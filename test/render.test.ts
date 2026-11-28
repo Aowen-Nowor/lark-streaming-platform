@@ -1,0 +1,156 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  ANSWER_ELEMENT_ID,
+  DEFAULT_THEME,
+  PANEL_ELEMENT_ID,
+  STOP_BUTTON_ID,
+  cardShell,
+  renderDeliverCard,
+  renderFullCard,
+  renderInitialCard,
+  renderInteractionPending,
+  renderInteractionSettled,
+  renderSealedCard,
+  sanitizeMarkdown,
+  trimToBudget,
+  type PanelRow,
+  type RenderState,
+} from "../src/render/index.js";
+import { CARD_BYTE_BUDGET, measureCardBytes } from "../src/transport/budget.js";
+
+function elementIds(card: Record<string, unknown>): string[] {
+  const body = (card.body ?? {}) as { elements?: Record<string, unknown>[] };
+  return (body.elements ?? []).map((e) => String(e.element_id ?? e.tag ?? ""));
+}
+
+describe("卡片三产物", () => {
+  it("初始卡：answer 元素 + 停止按钮，无面板", () => {
+    const card = renderInitialCard(DEFAULT_THEME);
+    const ids = elementIds(card);
+    expect(ids).toContain(ANSWER_ELEMENT_ID);
+    expect(ids).toContain(STOP_BUTTON_ID);
+    expect(ids).not.toContain(PANEL_ELEMENT_ID);
+    expect((card.config as { streaming_mode: boolean }).streaming_mode).toBe(true);
+  });
+
+  it("流式卡：有面板时有 collapsible_panel", () => {
+    const state: RenderState = {
+      answer: "你好",
+      panelRows: [{ kind: "tool", toolName: "terminal", toolDetail: "ls", pending: false, durationMs: 1200 }],
+      panelTitle: "agent loop · 2.0s",
+    };
+    const ids = elementIds(renderFullCard(state, DEFAULT_THEME));
+    expect(ids).toContain(PANEL_ELEMENT_ID);
+    expect(ids).toContain(ANSWER_ELEMENT_ID);
+  });
+
+  it("定稿卡：关流式 + 有页脚 + 无停止按钮", () => {
+    const state: RenderState = {
+      answer: "终值",
+      panelRows: [],
+      panelTitle: "",
+      footer: { durationMs: 3200, model: "claude", usage: { inputTokens: 10, outputTokens: 5 } },
+    };
+    const card = renderSealedCard(state, DEFAULT_THEME);
+    expect((card.config as { streaming_mode: boolean }).streaming_mode).toBe(false);
+    expect(elementIds(card)).not.toContain(STOP_BUTTON_ID);
+    expect(JSON.stringify(card)).toContain("tokens");
+  });
+});
+
+describe("字节预算裁剪", () => {
+  const big = (rows: PanelRow[]): RenderState => ({
+    answer: "答".repeat(20_000),
+    panelRows: rows,
+    panelTitle: "",
+  });
+
+  it("先裁 interim 行，再裁历史 thinking 轮，最后截 answer", () => {
+    const rows: PanelRow[] = [
+      { kind: "interim", text: "第一行播报" },
+      { kind: "thinking", text: "旧轮", roundIndex: 1 },
+      { kind: "thinking", text: "当前轮", roundIndex: 2 },
+    ];
+    const out = trimToBudget(big(rows), DEFAULT_THEME);
+    expect(out.state.panelRows.some((r) => r.kind === "interim")).toBe(false);
+    expect(out.state.panelRows.some((r) => r.kind === "thinking" && r.roundIndex === 1)).toBe(false);
+    // 当前轮保留
+    expect(out.state.panelRows.some((r) => r.kind === "thinking" && r.roundIndex === 2)).toBe(true);
+    expect(out.report.trimmedInterim).toBe(1);
+    expect(out.report.trimmedThinkingRounds).toBe(1);
+    expect(out.report.answerTruncated).toBe(true);
+    expect(out.report.bytes).toBeLessThanOrEqual(CARD_BYTE_BUDGET);
+  });
+
+  it("小卡不裁剪", () => {
+    const out = trimToBudget({ answer: "短", panelRows: [], panelTitle: "" }, DEFAULT_THEME);
+    expect(out.report.answerTruncated).toBe(false);
+  });
+});
+
+describe("markdown 卫生化", () => {
+  it("默认剥 <at>，显式放开则保留", () => {
+    expect(sanitizeMarkdown("你好 <at id=all></at>大家")).not.toContain("<at");
+    expect(sanitizeMarkdown("<at id=all></at>", { allowAtUsers: true })).toContain("<at");
+  });
+
+  it("表格超限降级为代码块（保内容）", () => {
+    const table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    const out = sanitizeMarkdown(table.repeat(4), { maxTables: 2 });
+    expect(out).toContain("```");
+  });
+});
+
+describe("交互卡", () => {
+  it("审批卡：允许/拒绝两个顶层 button + 命令原文", () => {
+    const card = renderInteractionPending(
+      { id: "r1", kind: "approval", question: "允许执行吗？", detail: "rm -rf build" },
+      DEFAULT_THEME,
+    );
+    const elements = ((card.body as { elements: Record<string, unknown>[] }).elements ?? []);
+    const buttons = elements.filter((e) => e.tag === "button");
+    expect(buttons.length).toBe(2);
+    expect(JSON.stringify(card)).toContain("rm -rf build");
+  });
+
+  it("澄清卡：选项按钮 + 输入框", () => {
+    const card = renderInteractionPending(
+      { id: "r2", kind: "clarify", question: "选哪个？", options: [{ id: "0", label: "甲" }, { id: "1", label: "乙" }] },
+      DEFAULT_THEME,
+    );
+    const tags = ((card.body as { elements: Record<string, unknown>[] }).elements ?? []).map((e) => e.tag);
+    expect(tags).toContain("button");
+    expect(tags).toContain("input");
+  });
+
+  it("终态卡零可交互控件", () => {
+    const card = renderInteractionSettled({ id: "r3", kind: "clarify", question: "q" }, "confirmed", DEFAULT_THEME, "乙");
+    const tags = ((card.body as { elements: Record<string, unknown>[] }).elements ?? []).map((e) => e.tag);
+    expect(tags).not.toContain("button");
+    expect(JSON.stringify(card)).toContain("Confirmed");
+    expect(JSON.stringify(card)).toContain("乙");
+  });
+});
+
+describe("deliver 静态卡与元素上限", () => {
+  it("空正文有占位，不会投出只有标题的空卡", () => {
+    const card = renderDeliverCard("   ", DEFAULT_THEME, { title: "任务完成" });
+    expect(JSON.stringify(card)).toContain("no content");
+  });
+
+  it("job_id 溯源行保留", () => {
+    const card = renderDeliverCard("索引完成", DEFAULT_THEME, { jobId: "967430ee4ab2" });
+    expect(JSON.stringify(card)).toContain("967430ee4ab2");
+  });
+
+  it("元素超过 200 折叠尾部", () => {
+    const elements = Array.from({ length: 250 }, (_, i) => ({ tag: "div", text: { tag: "lark_md", content: `${i}` } }));
+    const card = cardShell(elements);
+    expect(((card.body as { elements: unknown[] }).elements ?? []).length).toBeLessThanOrEqual(200);
+  });
+
+  it("字节测量按 UTF-8", () => {
+    expect(measureCardBytes({ a: "中" })).toBeGreaterThan(10);
+  });
+});

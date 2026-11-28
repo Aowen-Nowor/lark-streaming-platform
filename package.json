@@ -1,0 +1,22 @@
+{
+  "name": "lark-streaming-platform",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "独立飞书/Lark 流式卡片平台 — 任何 agent 通过 LSEP 协议双向接入",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}

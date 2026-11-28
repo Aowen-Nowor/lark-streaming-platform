@@ -2,14 +2,14 @@
 
 # lark-streaming-platform
 
-**独立的飞书 / Lark 流式卡片平台 — 任何 agent 通过统一事件协议接入**
+**飞书 / Lark 流式卡片平台 — 任何 agent 双向接入**
 
 [![version](https://img.shields.io/badge/version-0.0.1-blue)](CHANGELOG.md)
-[![python](https://img.shields.io/badge/python-3.11%2B-informational)](#)
+[![node](https://img.shields.io/badge/node-%E2%89%A522-informational)](#)
 [![license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
-[![status](https://img.shields.io/badge/status-Phase%204%20接入层已交付-green)](docs/design/00-overview.md)
+[![status](https://img.shields.io/badge/status-R1%20TypeScript%20%E6%A0%B8%E5%BF%83-green)](docs/design/00-overview.md)
 
-*统一事件协议 · 显式回合状态机 · 零宿主依赖 · 消息永不丢*
+*统一事件协议 · 显式回合状态机 · agent 零感知核心 · 消息永不丢*
 
 </div>
 
@@ -17,108 +17,82 @@
 
 ## 这是什么
 
-一个**独立**的飞书 CardKit 2.0 流式卡片平台：把「agent 出站事件流」翻译成
-「飞书流式卡片体验」（打字机回答、工具与思考实时面板、澄清交互、回合外投递）。
+用户在飞书发消息 → 平台把它交给任意 agent（Codex / dsh / Hermes / Claude /
+OpenClaw）→ agent 的流式输出实时渲染成飞书卡片：打字机正文、工具与推理面板、
+审批与澄清按钮、页脚统计。**agent 只经协议说话，平台不认任何 agent 的名字。**
 
-**任何 agent**——hermes、openclaw、codex、Claude 或其他——只要能把出站事件
-按统一协议投递进来，就获得完整的流式卡片能力。hermes 是第一个接入方，
-不是地基。
-
-### 与前代项目的关系
-
-前代 [hermes-lark-streaming](https://github.com/Aowen-Nowor/hermes-lark-streaming)
-（v2.1.x）是以 hermes 内置飞书平台为地基的插件实现。本项目是其架构终点
-的从头重设计：
-
-- 前代生产验证的全部平台知识（CardKit 怪癖、竞态事故档案、性能守恒）
-  **冻结**在 [`docs/design/04-knowledge-freeze.md`](docs/design/04-knowledge-freeze.md)
-- 前代仓库已终态化：停止更新、只读归档（ADR D9，2027-01-01 转私有）
-- 版本号由用户明示变更（ADR D10）：里程碑与交付批次不自动联动版本号
-
-## 架构（五层，依赖单向向下）
+## 架构
 
 ```
-┌ 接入层   adapters/hermes | openclaw | …（其他 agent 按 LSEP/1 通用协议接入，每接入方只写这层）
-├ 协议层   统一事件信封（JSON over stdio / HTTP / WS）+ 多语言 SDK
-├ 编排层   显式回合状态机 / 竞态守卫 / 会话续期 / 看门狗 / GC / 降级
-├ 渲染层   版本化卡片 Schema + 主题 token → 纯函数渲染
-└ 传输层   CardKit REST 客户端 / 限频 / 序列自愈 / 重试 / 字节预算
+飞书（长连接事件 + 卡片回调 HTTP）
+   │
+   ▼  src/feishu/      归一化入站、去重、@门控、命令解析
+   ▼  src/session/     chat ↔ agent 绑定、/agent /new /stop
+   ▼  src/engine/      回合状态机、竞态守卫、降级、GC
+   ▼  src/runtime/     codex / dsh / hermes / …
+   │
+   ├  src/render/      纯函数：RenderState + Theme → CardKit JSON
+   └  src/transport/   CardKit/IM REST、seq 自愈、退避、字节预算
 ```
 
-依赖方向红线：**下层永不 import 上层**；编排层及以下零 agent 感知、
-零宿主 ABI 依赖。
+依赖单向向下：渲染与传输不知道引擎，引擎不知道 agent。
 
-## 部署双形态（同一 core）
+## 快速开始
 
-| 形态 | 适用 | 说明 |
-|------|------|------|
-| **A · 库** | Python agent（hermes 等） | `pip install`，进程内直调引擎，零网络跳 |
-| **B · 网关** | 非 Python agent（openclaw / codex 等） | 常驻服务，HTTP / WS / stdio 三种协议绑定 |
+```bash
+npm install
+npm run typecheck && npm test
+
+export FEISHU_APP_ID=cli_xxx
+export FEISHU_APP_SECRET=xxx
+export FEISHU_VERIFICATION_TOKEN=xxx      # 卡片按钮回调验签
+export LSP_AGENT=codex                    # codex | dsh | hermes
+npm run dev
+```
+
+在飞书里 @ 机器人发一条消息即可。卡片按钮的回调地址需要公网可达
+（`http://<host>:7810/v1/feishu/callback`，长连接不支持回调订阅）。
+
+Hermes 侧多一个 Python 薄壳：
+
+```bash
+cp -r python/hermes-plugin ~/.hermes/plugins/lsp-feishu
+hermes plugins enable lsp-feishu && hermes gateway restart
+export LSP_HERMES_URL=ws://127.0.0.1:7811   # 平台侧启用 hermes runtime
+```
+
+## 支持的 agent
+
+| agent | 接入 | 回答粒度 | 状态 |
+|-------|------|---------|------|
+| Codex | `codex app-server`（JSON-RPC / stdio） | token | 已实现 |
+| dsh（DeepSeek Harness） | `dsh --profile sdk`（JSON-RPC / stdio） | 整条消息 | 已实现 |
+| Hermes | Python 插件（`kind: platform`）+ 钩子 | token | 已实现（真机待验） |
+| Claude | Claude Agent SDK | token | 接口已定，未实现 |
+| OpenClaw | Gateway WS RPC | 待查 | 接口已定，未实现 |
+
+新增一个 agent = 实现 `src/runtime/types.ts` 的 7 个动词 + 能力声明；核心代码
+不改。能力差异（无 token 流、无中断、无计划）由核心按声明降级，而不是报错。
+
+## 文档
+
+- [`docs/design/00-overview.md`](docs/design/00-overview.md) — 终态、范围、架构、ADR
+- [`docs/design/01-protocol.md`](docs/design/01-protocol.md) — LSEP/2 协议（对外契约）
+- [`docs/design/02-engine.md`](docs/design/02-engine.md) — 状态机、定时器、守卫、降级
+- [`docs/design/03-runtimes.md`](docs/design/03-runtimes.md) — agent 接口、能力矩阵、各接入方接线
+- [`docs/design/04-session.md`](docs/design/04-session.md) — 入站、路由、交互闭环、部署契约
+- [`docs/design/05-card-schema.md`](docs/design/05-card-schema.md) — 卡片 Schema、主题、字节预算
+- [`docs/design/06-knowledge-freeze.md`](docs/design/06-knowledge-freeze.md) — CardKit 怪癖与事故档案
+- [`legacy/python/`](legacy/python/README.md) — 冻结的旧 Python 实现（对照 oracle）
 
 ## 设计纪律
 
-1. **可靠性第一（最高优先级）**——与飞书的交互一定不能出问题 >
-   功能丰富度 > 通用性优雅度；必要时动用真实飞书环境验证（授权已获，
-   见设计文档 02-engine §10 三层验证漏斗）
-2. **设计先行**——全部规格冻结后才写引擎代码（Phase 0 是本仓库的锚点）
-3. **知识冻结**——前代的伤疤（带事故日期）先变成规范与验收基线，再动代码
-4. **架构动而语言不动**——不同时变更架构与语言，重写风险不乘法放大
-5. **协议是永久契约，适配层是脚手架**——LSEP 是面向第三方的公开标准
-   （官方仅凭文档即可接入）；现阶段适配层代官方做接入，未来官方
-   原生接入后适配层整体退役
-6. **版本号由用户明示变更**——任何自动化 bump 均不允许；里程碑与
-   交付批次不自动联动版本号（用户裁决 2026-11-20，ADR D10）
-
-## 路线图
-
-| 阶段 | 内容 | 状态 |
-|------|------|------|
-| Phase 0 | 设计文档（协议 / 状态机 / 卡片 Schema / 知识冻结 / 接入契约） | **完成** |
-| Phase 1 | 传输层（CardKit REST + 怪癖知识落地）+ 渲染层（Schema + 主题 + 三产物） | **完成** |
-| Phase 2 | 编排层（状态机 + 全部竞态守卫 + 降级） | **完成** |
-| Phase 3 | 协议层（LSEP/1 三绑定 stdio / HTTP / WS + hello 握手） | **完成** |
-| Phase 4 | 接入层（hermes 形态 A / openclaw 形态 B / legacy 转换器 / 网关 shell / ADAPTER_SDK） | **完成** |
-| Phase 5 | 测试台架（mock 移植 + 行为验收基线跑通）+ L3 真飞书火力脚本 | **完成（真火 9 场景 + §6 五项补测冻结）** |
-| Phase 6 | 双跑对照（旧/新同语料 12 场景 + 发现项修复 F1-F3）→ 生产切换 | **双跑完成（切换待用户裁决）** |
-
-## 文档索引
-
-- [`docs/design/00-overview.md`](docs/design/00-overview.md) — 终态定义、范围、分层、里程碑
-- [`docs/design/01-protocol.md`](docs/design/01-protocol.md) — 统一事件协议 v1（核心规格）
-- [`docs/design/02-engine.md`](docs/design/02-engine.md) — 回合状态机与竞态守卫
-- [`docs/design/03-card-schema.md`](docs/design/03-card-schema.md) — 卡片 Schema 与主题 token
-- [`docs/design/04-knowledge-freeze.md`](docs/design/04-knowledge-freeze.md) — 前代知识冻结（怪癖表 / 事故档案 / 验收基线）
-- [`docs/design/05-adapters.md`](docs/design/05-adapters.md) — 接入契约与双形态接入计划
-- [`docs/ADAPTER_SDK.md`](docs/ADAPTER_SDK.md) — **接入清单（四件事 / 双形态上手 / 配置面 / 降级履行）**
-- [`docs/dual-run-report.md`](docs/dual-run-report.md) — Phase 6 双跑对照报告（12 场景 / 发现项 F1-F3 处置 / 生产切换前置）
-
-## 快速上手
-
-形态 A（Python agent，in-process）：
-
-```python
-from lark_streaming.adapters import HermesAdapter, NativeAction
-# engine + transport 装配见 ADAPTER_SDK §2；hermes 网关出站钩子：
-res = await adapter.send(chat_id, content, metadata)   # 元数据契约翻译面
-if res.action is NativeAction.NATIVE:
-    ...  # 降级履行：原生通道投递 res.native_text（消息永不丢）
-```
-
-形态 B（网关常驻，任意 agent）：
-
-```bash
-FEISHU_APP_ID=… FEISHU_APP_SECRET=… python -m lark_streaming --bind stdio
-# stdin 事件行 / stderr 回执行；HTTP / WS 绑定见 ADAPTER_SDK §3
-```
-
-## 真飞书验收（L3）
-
-```bash
-export FEISHU_E2E_REAL=1 FEISHU_E2E_APP_ID=cli_xxx FEISHU_E2E_APP_SECRET=xxx FEISHU_E2E_CHAT_ID=oc_xxx
-python3 scripts/e2e_real.py                 # 全场景真火（流式/面板/澄清/回复/并发）
-python3 scripts/e2e_real.py --mock          # 零写干跑（免凭证，L2 台架承载）
-python3 scripts/e2e_real.py --probe-rate-limit --probe-seq   # §6 知识冻结数值补测探针
-```
+1. **可靠性第一**：与飞书的交互不能出问题 > 功能 > 优雅；卡片失败一律原生文本
+   兜底，消息永不丢。
+2. **协议先行**：协议是对外契约，先改文档与类型再改实现。
+3. **知识冻结**：每条怪癖都要有来源和对应断言，不靠记忆。
+4. **agent 零感知**：agent 差异只能出现在 `src/runtime/`。
+5. **版本号冻结 0.0.1**（ADR D10）：只由维护者明示变更。
 
 ## License
 

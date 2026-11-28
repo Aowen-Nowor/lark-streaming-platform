@@ -1,44 +1,52 @@
 # 贡献指南
 
-欢迎为 lark-streaming-platform 做贡献！无论是报 bug、提功能建议、补文档，还是直接提交代码，都欢迎。
+欢迎为 lark-streaming-platform 做贡献！报 bug、提功能、补文档、交代码都欢迎。
 
 ## 提 Issue
 
-- 先搜索一下已有的 Issue，避免重复。
-- 报 bug 请用「Bug 报告」模板，写清复现步骤、期望结果、实际结果、环境（Python 版本、安装方式、绑定形态 stdio / HTTP / WS）。
-- 功能建议请用「功能建议」模板，写清解决的问题和使用场景。
-- 安全问题请不要公开提 Issue：涉及密钥、凭证、鉴权绕过的问题，请先私下联系维护者，不要把真实凭证贴进 Issue。
+- 先搜已有 Issue，避免重复。
+- Bug 用「Bug 报告」模板：复现步骤、期望、实际、环境（Node 版本、哪个 agent、
+  是长连接还是卡片回调出的问题）。
+- 安全问题不要公开提：涉及凭证、验签绕过、密钥泄漏的问题请私下联系维护者，
+  不要把真实凭证贴进 Issue。
 
 ## 提 PR
 
-1. Fork 本仓库，基于 `main` 分支新建分支（分支名如 `fix/xxx`、`feat/xxx`）。
-2. 改动尽量小而聚焦，一个 PR 只做一件事。
-3. 提交前本地跑通测试（见下）。
-4. 提交 PR 时按模板填写：改了什么、为什么改、怎么测的。
-5. 大的架构或协议改动请先提 Issue 讨论，设计先行：先更新 `docs/design/` 对应文档，再动代码。
+1. Fork，基于 `main` 新建分支（`fix/xxx`、`feat/xxx`）。
+2. 一个 PR 只做一件事。
+3. 提交前本地跑通 `npm run typecheck && npm test`。
+4. 大的架构或协议改动先提 Issue：先改 `docs/design/` 对应文档，再动代码。
+5. 协议改动必须同时更新 `src/protocol/types.ts`、`docs/design/01-protocol.md`
+   与 `test/protocol.test.ts`——三者不一致视为未完成。
 
 ## 本地开发
 
 ```bash
 git clone https://github.com/Aowen-Nowor/lark-streaming-platform.git
 cd lark-streaming-platform
-python3 -m venv .venv && source .venv/bin/activate  # Python >= 3.11
-pip install -e ".[dev,gateway]"
-pytest  # 全套测试
+npm install
+npm run typecheck
+npm test
 ```
 
-- `pytest`：单元 + L2 mock 台架测试，不需要真实飞书凭证。
-- `python3 scripts/e2e_real.py --mock`：零写干跑。
-- 真飞书验收（L3）需要飞书应用凭证，默认不跑；见 README「真飞书验收」一节。
+测试不需要真实飞书凭证：`FakeTransport` 只实现引擎消费面，不发网络请求。
+
+Hermes 薄壳（需要 Hermes 本机安装）：
+
+```bash
+cp -r python/hermes-plugin ~/.hermes/plugins/lsp-feishu
+hermes plugins doctor ~/.hermes/plugins/lsp-feishu --ci
+```
+
+旧的 Python 实现冻结在 `legacy/python/`：不接受新功能，只用作行为对照。发现
+缺陷请修 TypeScript 侧。
 
 ## 代码规范
 
-- 五层架构、依赖单向向下：下层永不 import 上层；编排层及以下零 agent 感知、零宿主 ABI 依赖。
-- 保持现有的错误分类与重试分道；新增飞书错误码先入 `transport/errors.py` 的码表，再进 mock 与测试。
-- 日志只记 id 与错误码，不记消息内容与密钥；新增日志先过 `errors.py` 的脱敏。
-- 不要提交真实凭证：`app_id` / `app_secret` / token 只放环境变量，不要写进 `lsp.yaml` 后提交，也不要提交 `.env` 文件。
-- 版本号不自动 bump：任何情况下都不要改 `pyproject.toml` 里的版本号（ADR D10，版本号由维护者明示变更）。
-
-## 行为准则
-
-友善、就事论事。欢迎新手提问，第一次贡献遇到问题可以直接在 Issue 里问。
+- 分层单向：`render` / `transport` 不 import 上层；`engine` 不出现任何 agent 名字；
+  `render` 是纯函数（无 IO、无时钟、无随机）。
+- 新增飞书错误码：先进 `src/transport/errors.ts` 的码表，再补 `test/transport.test.ts`
+  与本文件同级的 `docs/design/06-knowledge-freeze.md`。
+- 日志只记 id、错误码与长度，不记消息内容与密钥（用 `sanitizeMessage`）。
+- 不提交真实凭证：`app_id` / `app_secret` / token 只经环境变量注入。
+- 不改版本号：`package.json` 的 `0.0.1` 由维护者明示变更（ADR D10）。

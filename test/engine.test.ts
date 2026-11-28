@@ -1,0 +1,156 @@
+import { describe, expect, it } from "vitest";
+
+import { StreamingEngine } from "../src/engine/engine.js";
+import { TurnPhase } from "../src/engine/state.js";
+import { FeishuError, CODE } from "../src/transport/errors.js";
+import type { FeishuTransport } from "../src/transport/client.js";
+import { FakeTransport, frame } from "./helpers.js";
+
+function make(): { engine: StreamingEngine; transport: FakeTransport; clock: { t: number } } {
+  const transport = new FakeTransport();
+  const clock = { t: 1000 };
+  const engine = new StreamingEngine(transport as unknown as FeishuTransport, {
+    clock: () => clock.t,
+    settings: { clarifyWindowSec: 0, panelFlushSec: 0, gcSweepSec: 300 },
+    logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+  });
+  return { engine, transport, clock };
+}
+
+describe("完整回合", () => {
+  it("turn.start → delta → 面板 → final：恰好一卡、定稿关流式", async () => {
+    const { engine, transport } = make();
+    const start = await engine.submit(frame("turn.start", { title: "任务" }));
+    expect(start.verdict).toBe("consumed");
+    expect(start.message_id).toBeTruthy();
+
+    const delta = await engine.submit(frame("answer.delta", { delta: "你好" }));
+    expect(delta.verdict).toBe("consumed");
+
+    const tool = await engine.submit(frame("tool.start", { tool: "terminal", preview: "ls" }));
+    expect(tool.verdict).toBe("consumed");
+
+    const fin = await engine.submit(frame("answer.final", { text: "你好世界" }));
+    expect(fin.verdict).toBe("consumed");
+
+    expect(transport.counts.cardkitCreate).toBe(1);
+    expect(transport.counts.sendCardByIdToChat).toBe(1);
+    expect(transport.counts.cardkitStreamElement).toBeGreaterThanOrEqual(2);
+    expect(transport.counts.cardkitCloseStreaming).toBe(1);
+    await engine.close();
+  });
+
+  it("turn.start 幂等：同 turn_id 不重复建卡", async () => {
+    const { engine, transport } = make();
+    await engine.submit(frame("turn.start", {}, { turn: "t1" }));
+    const again = await engine.submit(frame("turn.start", {}, { turn: "t1" }));
+    expect(again.verdict).toBe("consumed");
+    expect(transport.counts.cardkitCreate).toBe(1);
+    await engine.close();
+  });
+
+  it("跨回合迟到帧 fallback（永不误入新卡）", async () => {
+    const { engine } = make();
+    await engine.submit(frame("turn.start", {}, { turn: "t1" }));
+    const stale = await engine.submit(frame("answer.delta", { delta: "x" }, { turn: "t_old" }));
+    expect(stale.verdict).toBe("fallback");
+    expect(stale.detail).toBe("no_active_card");
+    await engine.close();
+  });
+
+  it("新 turn 打断旧回合：旧卡真落定后建新卡", async () => {
+    const { engine, transport } = make();
+    await engine.submit(frame("turn.start", {}, { turn: "t1" }));
+    await engine.submit(frame("answer.delta", { delta: "a" }, { turn: "t1" }));
+    await engine.submit(frame("turn.start", {}, { turn: "t2" }));
+    expect(transport.counts.cardkitCloseStreaming).toBe(1);
+    expect(transport.counts.cardkitCreate).toBe(2);
+    await engine.close();
+  });
+});
+
+describe("降级红线", () => {
+  it("建卡失败 → fallback + chat 降级 + 后续帧 degraded", async () => {
+    const { engine, transport, clock } = make();
+    transport.failOn("cardkitCreate", new FeishuError("nope", CODE.CARD_SIZE));
+    const ack = await engine.submit(frame("turn.start"));
+    expect(ack.verdict).toBe("fallback");
+    expect(ack.detail).toBe("create_failed:200860");
+
+    const next = await engine.submit(frame("answer.delta", { delta: "x" }));
+    expect(next.verdict).toBe("degraded");
+
+    // 冷却期满后下一帧即静默探测
+    clock.t += 31;
+    transport.clearFailures();
+    const probe = await engine.submit(frame("turn.start", {}, { turn: "t2" }));
+    expect(probe.verdict).toBe("consumed");
+    await engine.close();
+  });
+});
+
+describe("交互（澄清 / 审批）", () => {
+  it("clarify.request → PAUSED；回答后收口并续流", async () => {
+    const { engine, transport } = make();
+    await engine.submit(frame("turn.start"));
+    const req = await engine.submit(
+      frame("interaction.requested", {
+        interaction: { id: "r1", kind: "clarify", question: "选哪个？", options: [{ id: "0", label: "甲" }] },
+      }),
+    );
+    expect(req.verdict).toBe("consumed");
+    const box = (engine as unknown as { chats: Map<string, { turn: { phase: TurnPhase } }> }).chats.get("oc_test")!;
+    expect(box.turn.phase).toBe(TurnPhase.PAUSED);
+    expect(engine.resolveInteraction("r1")).not.toBeNull();
+
+    const resolved = await engine.submit(frame("interaction.resolved", { request_id: "r1", choice: "option:0" }));
+    expect(resolved.verdict).toBe("consumed");
+    expect(box.turn.phase).toBe(TurnPhase.STREAMING);
+    const update = transport.callsOf("cardkitUpdate").at(-1) as { card: unknown };
+    expect(JSON.stringify(update.card)).toContain("Confirmed");
+    await engine.close();
+  });
+
+  it("未知 requestId 的回答 → 不写卡（一次性过期语义）", async () => {
+    const { engine, transport } = make();
+    await engine.submit(frame("turn.start"));
+    const before = transport.counts.cardkitUpdate ?? 0;
+    expect(await engine.expireInteraction("nope")).toBe(false);
+    expect(transport.counts.cardkitUpdate ?? 0).toBe(before);
+    await engine.close();
+  });
+
+  it("口令类永不落卡（fallback）", async () => {
+    const { engine } = make();
+    await engine.submit(frame("turn.start"));
+    const ack = await engine.submit(
+      frame("interaction.requested", { interaction: { id: "s1", kind: "secret", question: "sudo 密码" } }),
+    );
+    expect(ack.verdict).toBe("fallback");
+    expect(ack.detail).toBe("secret_requires_private_flow");
+    await engine.close();
+  });
+});
+
+describe("回合外投递", () => {
+  it("deliver 旁路建卡（不影响回合状态）", async () => {
+    const { engine, transport } = make();
+    const ack = await engine.submit(frame("deliver", { text: "索引完成", footer: { job_id: "job_1" } }, { turn: "" }));
+    expect(ack.verdict).toBe("consumed");
+    expect(transport.counts.deliverCard).toBe(1);
+    await engine.close();
+  });
+});
+
+describe("观测面", () => {
+  it("health 默认只回汇总，verbose 才给明细", async () => {
+    const { engine } = make();
+    await engine.submit(frame("turn.start"));
+    const summary = engine.snapshotHealth(false);
+    expect(summary.chats).toBeUndefined();
+    expect(summary.active_cards).toBe(1);
+    const verbose = engine.snapshotHealth(true);
+    expect((verbose.chats as Record<string, { turn_phase: string }>)["oc_test"]?.turn_phase).toBe("streaming");
+    await engine.close();
+  });
+});

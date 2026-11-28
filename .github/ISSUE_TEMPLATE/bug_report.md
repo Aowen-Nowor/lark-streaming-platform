@@ -20,9 +20,9 @@ labels: bug
 <!-- 实际发生了什么，贴关键日志（注意脱敏，不要贴 app_secret / token） -->
 
 ## 环境
-- Python 版本：
-- 安装方式：（pip install / 源码 / 网关）
-- 绑定形态：（stdio / HTTP / WS / 形态 A 库调用）
+- Node 版本：
+- 使用的 agent：（codex / dsh / hermes / claude / openclaw）
+- 出问题的通道：（长连接事件 / 卡片回调 / 卡片更新）
 - 版本：0.0.1
 
 ## 其他信息
