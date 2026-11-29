@@ -85,7 +85,7 @@ describe("折叠面板行样式", () => {
     { pending: false, durationMs: 1200, status: "1.2s" },
   ])("工具标题加粗并保留状态 $status，第二行详情使用行内代码", ({ pending, durationMs, status }) => {
     const row = buildPanelRow({ kind: "tool", toolName: "terminal", toolDetail: "docker ps --format '{{.Names}}'", pending, durationMs }, DEFAULT_THEME);
-    expect(row.icon).toMatchObject({ tag: "standard_icon", token: "terminal_outlined" });
+    expect(row.icon).toMatchObject({ tag: "standard_icon", token: "code_outlined" });
     expect(row.text).toEqual({ tag: "lark_md", content: `**terminal** · ${status}\n\`docker ps --format '{{.Names}}'\`` });
   });
 
@@ -124,8 +124,8 @@ describe("折叠面板行样式", () => {
   });
 
   it.each([
-    { row: { kind: "plan", planSteps: [{ id: "1", title: "读取仓库", status: "done" }] } as PanelRow, token: "todo_outlined", content: "**1/1**\n✓ 读取仓库" },
-    { row: { kind: "file", filePath: "src/index.ts", additions: 2, deletions: 1 } as PanelRow, token: "file_edit_outlined", content: "**edit** `src/index.ts` +2 −1" },
+    { row: { kind: "plan", planSteps: [{ id: "1", title: "读取仓库", status: "done" }, { id: "2", title: "修改", status: "running" }, { id: "3", title: "验证", status: "pending" }] } as PanelRow, token: "todo_outlined", content: "**1/3**\n✓ 读取仓库\n◐ 修改\n○ 验证" },
+    { row: { kind: "file", filePath: "src/index.ts", additions: 2, deletions: 1 } as PanelRow, token: "edit_outlined", content: "**edit** `src/index.ts` +2 −1" },
     { row: { kind: "subagent", text: "检查仓库", subagentStatus: "done" } as PanelRow, token: "robot-add_outlined", content: "**检查仓库** · done" },
   ])("$row.kind 行带左侧标准图标，正文保持原样", ({ row, token, content }) => {
     expect(buildPanelRow(row, DEFAULT_THEME)).toEqual({
@@ -135,10 +135,37 @@ describe("折叠面板行样式", () => {
     });
   });
 
-  it("notice 行保留 emoji 前缀", () => {
-    expect(buildPanelRow({ kind: "notice", level: "warn", text: "请注意" }, DEFAULT_THEME)).toEqual({
-      tag: "div", text: { tag: "lark_md", content: "⚠️ 请注意" },
+  it.each([
+    { level: "info", token: "info_outlined", color: "grey" },
+    { level: "warn", token: "warning_outlined", color: "orange" },
+    { level: "error", token: "ban_outlined", color: "red" },
+    { level: undefined, token: "info_outlined", color: "grey" },
+  ] as const)("notice $level 行使用标准图标，正文无 emoji 前缀", ({ level, token, color }) => {
+    expect(buildPanelRow({ kind: "notice", level, text: "请注意" }, DEFAULT_THEME)).toEqual({
+      tag: "div",
+      icon: { tag: "standard_icon", token, size: "16px 16px", color },
+      text: { tag: "lark_md", content: "请注意" },
     });
+  });
+
+  it("interim 行保留原有格式", () => {
+    expect(buildPanelRow({ kind: "interim", text: "处理中" }, DEFAULT_THEME)).toEqual({
+      tag: "div", text: { tag: "lark_md", content: "💬 处理中" },
+    });
+  });
+
+  it.each([
+    { toolName: "terminal", token: "code_outlined", color: "grey" },
+    { toolName: "run_command", token: "code_outlined", color: "grey" },
+    { toolName: "shell", token: "code_outlined", color: "grey" },
+    { toolName: "read_file", token: "doc_outlined", color: "blue" },
+    { toolName: "write_file", token: "edit_outlined", color: "green" },
+    { toolName: "patch", token: "edit_outlined", color: "green" },
+    { toolName: "edit", token: "edit_outlined", color: "green" },
+    { toolName: "browser", token: "language_outlined", color: "purple" },
+  ])("$toolName 使用指定的官方 token 并保留颜色", ({ toolName, token, color }) => {
+    expect(buildPanelRow({ kind: "tool", toolName }, DEFAULT_THEME).icon)
+      .toEqual({ tag: "standard_icon", token, size: "16px 16px", color });
   });
 
   it("代码详情在截断和加定界符前剥除 at，完整卡片载荷无 at", () => {
@@ -160,7 +187,7 @@ describe("折叠面板行样式", () => {
       tag: "collapsible_panel", expanded: true, vertical_spacing: "8px",
       header: {
         title: { tag: "markdown", content: "标题" }, vertical_align: "center",
-        icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
+        icon: { tag: "standard_icon", token: "down_outlined", size: "16px 16px" },
         icon_position: "right", icon_expanded_angle: -180,
       },
     });
@@ -175,6 +202,77 @@ describe("折叠面板行样式", () => {
     expect(rows.at(-1)).toMatchObject({ text: { content: "…(+55)" } });
     expect(elements.find((e) => e.element_id === ANSWER_ELEMENT_ID)?.content).toBe("终值");
     expect(elements.find((e) => e.element_id === FOOTER_ELEMENT_ID)?.content).toContain("test");
+  });
+});
+
+describe("官方图标 token 回归", () => {
+  it("完整卡片及澄清/审批各状态的所有 standard_icon 都在固定白名单内", () => {
+    // 用户逐项核对的官方 Enumerations for icons 清单（2026-07-21 更新）。
+    // 独立于主题维护，禁止从实现动态生成白名单。
+    const allowedTokens = new Set([
+      "lock_outlined", "info_outlined", "robot-add_outlined", "search_outlined",
+      "image_outlined", "time_outlined", "warning_outlined", "todo_outlined",
+      "resolve_filled", "close_filled", "app_outlined", "code_outlined",
+      "doc_outlined", "edit_outlined", "language_outlined", "down_outlined", "ban_outlined",
+    ]);
+    // 遍历全部默认工具映射，新增映射也必须接受白名单检查；额外覆盖未知工具回退。
+    const toolRows: PanelRow[] = [...Object.keys(DEFAULT_THEME.toolIcons), "unknown_tool"].map((toolName) => ({
+      kind: "tool", toolName, toolDetail: "工具详情", pending: false, durationMs: 1200,
+    }));
+    const state: RenderState = {
+      answer: "完整回答",
+      panelTitle: "agent loop",
+      panelRows: [
+        ...toolRows,
+        { kind: "thinking", roundIndex: 1, text: "检查仓库", roundFinalized: true },
+        { kind: "plan", planSteps: [
+          { id: "1", title: "读取", status: "done" },
+          { id: "2", title: "修改", status: "running" },
+          { id: "3", title: "验证", status: "pending" },
+        ] },
+        { kind: "file", filePath: "src/index.ts", additions: 2, deletions: 1 },
+        { kind: "subagent", text: "检查", subagentStatus: "done" },
+        { kind: "interim", text: "进度播报" },
+        { kind: "notice", level: "info", text: "提示" },
+        { kind: "notice", level: "warn", text: "警告" },
+        { kind: "notice", level: "error", text: "错误" },
+      ],
+      footer: { durationMs: 3200, model: "test", usage: { inputTokens: 10, outputTokens: 5 } },
+    };
+    const clarify = {
+      id: "icon-clarify", kind: "clarify" as const, question: "选哪个？",
+      options: [{ id: "0", label: "甲" }, { id: "1", label: "乙" }],
+    };
+    const approval = { id: "icon-approval", kind: "approval" as const, question: "允许执行吗？", detail: "ls" };
+    const cards = [renderFullCard(state, DEFAULT_THEME), renderSealedCard(state, DEFAULT_THEME)];
+    for (const interaction of [clarify, approval]) {
+      cards.push(renderInteractionPending(interaction, DEFAULT_THEME));
+      for (const status of ["confirmed", "denied", "expired", "unauthorized"] as const) {
+        cards.push(renderInteractionSettled(interaction, status, DEFAULT_THEME, "甲"));
+      }
+    }
+
+    const tokens: string[] = [];
+    function collectIcons(value: unknown): void {
+      if (Array.isArray(value)) {
+        value.forEach(collectIcons);
+      } else if (value !== null && typeof value === "object") {
+        const node = value as Record<string, unknown>;
+        if (node.tag === "standard_icon") {
+          expect(typeof node.token).toBe("string");
+          tokens.push(node.token as string);
+        }
+        Object.values(node).forEach(collectIcons);
+      }
+    }
+    // 检查实际序列化后的卡片 JSON，包括嵌套面板 header 与所有行。
+    collectIcons(JSON.parse(JSON.stringify(cards)));
+    expect(tokens.length).toBeGreaterThan(0);
+    for (const token of tokens) {
+      expect(allowedTokens.has(token), `不在官方图标白名单内的 token: ${token}`).toBe(true);
+    }
+    // 防止测试漏掉某个白名单图标的渲染路径。
+    expect(new Set(tokens)).toEqual(allowedTokens);
   });
 });
 

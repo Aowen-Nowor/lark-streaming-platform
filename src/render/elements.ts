@@ -83,7 +83,7 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
     const action = row.fileAction ?? "edit";
     return {
       tag: "div",
-      icon: { tag: "standard_icon", token: "file_edit_outlined", size: "16px 16px", color: "grey" },
+      icon: { tag: "standard_icon", token: "edit_outlined", size: "16px 16px", color: "grey" },
       text: {
         tag: "lark_md",
         content: `**${escapeInline(action)}** \`${escapeInline(row.filePath ?? "")}\`${
@@ -109,6 +109,18 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
       },
     };
   }
+  if (row.kind === "notice") {
+    const icon = row.level === "warn"
+      ? { token: "warning_outlined", color: "orange" }
+      : row.level === "error"
+        ? { token: "ban_outlined", color: "red" }
+        : { token: "info_outlined", color: "grey" };
+    return {
+      tag: "div",
+      icon: { tag: "standard_icon", ...icon, size: "16px 16px" },
+      text: { tag: "lark_md", content: escapeInline(row.text ?? "").slice(0, 600) },
+    };
+  }
   const levelIcon = row.level === "warn" ? "⚠️ " : row.level === "error" ? "⛔ " : "💬 ";
   return { tag: "div", text: { tag: "lark_md", content: levelIcon + escapeInline(row.text ?? "").slice(0, 600) } };
 }
@@ -123,7 +135,7 @@ export function buildPanelElement(rows: PanelRow[], theme: Theme, title: string)
     header: {
       title: { tag: "markdown", content: sanitizeMarkdown(title || theme.panelTitleDefault) },
       vertical_align: "center",
-      icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
+      icon: { tag: "standard_icon", token: "down_outlined", size: "16px 16px" },
       icon_position: "right",
       icon_expanded_angle: -180,
     },
