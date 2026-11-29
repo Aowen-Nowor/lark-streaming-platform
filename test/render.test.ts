@@ -4,6 +4,7 @@ import {
   ANSWER_ELEMENT_ID,
   DEFAULT_THEME,
   FOOTER_ELEMENT_ID,
+  i18nText,
   buildPanelRow,
   buildPanelElement,
   PANEL_ELEMENT_ID,
@@ -28,6 +29,18 @@ function elementIds(card: Record<string, unknown>): string[] {
 }
 
 describe("卡片三产物", () => {
+  it("默认卡壳声明繁体 locale，通用文案与停止按钮沿用简体中文", () => {
+    const card = renderInitialCard(DEFAULT_THEME);
+    expect(card.config).toMatchObject({ locales: ["en_us", "zh_cn", "zh_tw"] });
+    expect(i18nText(DEFAULT_THEME, "round_n", "3")).toMatchObject({
+      i18n_content: { en_us: "Round 3", zh_cn: "第 3 轮", zh_tw: "第 3 轮" },
+    });
+    const elements = (card.body as { elements: Record<string, unknown>[] }).elements;
+    expect(elements.find((e) => e.element_id === STOP_BUTTON_ID)).toMatchObject({
+      text: { i18n_content: { zh_cn: "停止", zh_tw: "停止" } },
+    });
+  });
+
   it("初始卡：answer 元素 + 停止按钮，无面板", () => {
     const card = renderInitialCard(DEFAULT_THEME);
     const ids = elementIds(card);
@@ -98,16 +111,34 @@ describe("折叠面板行样式", () => {
     const en = `**Round 1** · 2.3s\n${summary.slice(0, 600)}`;
     const zh = `**第 1 轮** · 2.3s\n${summary.slice(0, 600)}`;
     expect(row.icon).toMatchObject({ tag: "standard_icon", size: "16px 16px" });
-    expect(row.text).toEqual({ tag: "lark_md", content: en, i18n_content: { en_us: en, zh_cn: zh } });
+    expect(row.text).toEqual({ tag: "lark_md", content: en, i18n_content: { en_us: en, zh_cn: zh, zh_tw: zh } });
     expect(JSON.stringify(row)).not.toContain("`");
   });
 
   it("轮次文案可由主题覆盖，缺少轮次和耗时时不伪造标题", () => {
     const theme = { ...DEFAULT_THEME, text: { ...DEFAULT_THEME.text, round_n: ["Step {}", "步骤 {}"] as [string, string] } };
     expect(buildPanelRow({ kind: "thinking", roundIndex: 2, text: "小结" }, theme).text).toMatchObject({
-      content: "**Step 2**\n小结", i18n_content: { zh_cn: "**步骤 2**\n小结" },
+      content: "**Step 2**\n小结", i18n_content: { zh_cn: "**步骤 2**\n小结", zh_tw: "**步骤 2**\n小结" },
     });
     expect(buildPanelRow({ kind: "thinking", text: "小结" }, theme).text).toMatchObject({ content: "小结" });
+  });
+
+  it.each([
+    { row: { kind: "plan", planSteps: [{ id: "1", title: "读取仓库", status: "done" }] } as PanelRow, token: "todo_outlined", content: "**1/1**\n✓ 读取仓库" },
+    { row: { kind: "file", filePath: "src/index.ts", additions: 2, deletions: 1 } as PanelRow, token: "file_edit_outlined", content: "**edit** `src/index.ts` +2 −1" },
+    { row: { kind: "subagent", text: "检查仓库", subagentStatus: "done" } as PanelRow, token: "robot-add_outlined", content: "**检查仓库** · done" },
+  ])("$row.kind 行带左侧标准图标，正文保持原样", ({ row, token, content }) => {
+    expect(buildPanelRow(row, DEFAULT_THEME)).toEqual({
+      tag: "div",
+      icon: { tag: "standard_icon", token, size: "16px 16px", color: "grey" },
+      text: { tag: "lark_md", content },
+    });
+  });
+
+  it("notice 行保留 emoji 前缀", () => {
+    expect(buildPanelRow({ kind: "notice", level: "warn", text: "请注意" }, DEFAULT_THEME)).toEqual({
+      tag: "div", text: { tag: "lark_md", content: "⚠️ 请注意" },
+    });
   });
 
   it("代码详情在截断和加定界符前剥除 at，完整卡片载荷无 at", () => {
@@ -266,6 +297,9 @@ describe("交互卡", () => {
     expect(tags).not.toContain("button");
     expect(JSON.stringify(card)).toContain("Confirmed");
     expect(JSON.stringify(card)).toContain("乙");
+    const elements = (card.body as { elements: Record<string, unknown>[] }).elements;
+    expect(elements[1]).toMatchObject({ text: { i18n_content: { zh_cn: "已选择：乙", zh_tw: "已选择：乙" } } });
+    expect(elements[2]).toMatchObject({ text: { i18n_content: { zh_cn: "已确认", zh_tw: "已确认" } } });
   });
 });
 

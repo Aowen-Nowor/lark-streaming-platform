@@ -1,5 +1,5 @@
 /**
- * 主题与文案 — 03-card-schema §3。i18n 双语（en 默认 content + zh_cn i18n_content），
+ * 主题与文案 — 03-card-schema §3。i18n 双语（en 默认 content，zh_cn / zh_tw 共用简体文案），
  * 与飞书卡片 i18n 约定一致；品牌化只换 theme，不碰渲染代码。
  */
 
@@ -18,7 +18,7 @@ export interface Theme {
   reasoningLevel: string;
 }
 
-export const LOCALES = ["en_us", "zh_cn"] as const;
+export const LOCALES = ["en_us", "zh_cn", "zh_tw"] as const;
 
 const DEFAULT_TEXT: Record<string, [string, string]> = {
   agent_process: ["agent loop", "agent loop"],
@@ -99,5 +99,5 @@ export function titleFor(theme: Theme, toolName: string): string {
 /** 构造 i18n 文本节点（label / content 同时给 en 与 zh） */
 export function i18nText(theme: Theme, key: string, ...args: string[]): Record<string, unknown> {
   const [en, zh] = t(theme, key, ...args);
-  return { tag: "lark_md", content: en, i18n_content: { zh_cn: zh, en_us: en } };
+  return { tag: "lark_md", content: en, i18n_content: { zh_cn: zh, zh_tw: zh, en_us: en } };
 }

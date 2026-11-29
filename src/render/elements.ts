@@ -76,13 +76,14 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
     return {
       tag: "div",
       icon: { tag: "standard_icon", token: "robot-add_outlined", size: "16px 16px", color: "grey" },
-      text: { tag: "lark_md", content: en, i18n_content: { en_us: en, zh_cn: zh } },
+      text: { tag: "lark_md", content: en, i18n_content: { en_us: en, zh_cn: zh, zh_tw: zh } },
     };
   }
   if (row.kind === "file") {
     const action = row.fileAction ?? "edit";
     return {
       tag: "div",
+      icon: { tag: "standard_icon", token: "file_edit_outlined", size: "16px 16px", color: "grey" },
       text: {
         tag: "lark_md",
         content: `**${escapeInline(action)}** \`${escapeInline(row.filePath ?? "")}\`${
@@ -92,11 +93,16 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
     };
   }
   if (row.kind === "plan") {
-    return { tag: "div", text: { tag: "lark_md", content: planLines(row) } };
+    return {
+      tag: "div",
+      icon: { tag: "standard_icon", token: "todo_outlined", size: "16px 16px", color: "grey" },
+      text: { tag: "lark_md", content: planLines(row) },
+    };
   }
   if (row.kind === "subagent") {
     return {
       tag: "div",
+      icon: { tag: "standard_icon", token: "robot-add_outlined", size: "16px 16px", color: "grey" },
       text: {
         tag: "lark_md",
         content: `**${escapeInline(row.text ?? "subagent")}**${row.subagentStatus ? ` · ${escapeInline(row.subagentStatus)}` : ""}`,
@@ -159,7 +165,7 @@ export function buildStopButton(): Record<string, unknown> {
   return {
     tag: "button",
     element_id: STOP_BUTTON_ID,
-    text: { tag: "plain_text", content: "Stop", i18n_content: { zh_cn: "停止", en_us: "Stop" } },
+    text: { tag: "plain_text", content: "Stop", i18n_content: { zh_cn: "停止", zh_tw: "停止", en_us: "Stop" } },
     type: "default",
     behaviors: [{ type: "callback", value: { lsp_control: "stop" } }],
   };

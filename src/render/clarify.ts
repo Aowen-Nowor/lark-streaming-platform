@@ -136,7 +136,7 @@ export function renderInteractionSettled(
   }
   if (selected) {
     const [en, zh] = t(theme, "clarify_selected", escapeMd(sanitizeMarkdown(selected)));
-    elements.push({ tag: "div", text: { tag: "lark_md", content: en, i18n_content: { zh_cn: zh, en_us: en } } });
+    elements.push({ tag: "div", text: { tag: "lark_md", content: en, i18n_content: { zh_cn: zh, zh_tw: zh, en_us: en } } });
   }
   const key =
     state === "confirmed" ? "clarify_confirmed" : state === "expired" ? "clarify_expired" : state === "unauthorized" ? "clarify_unauthorized" : "status_failed";
