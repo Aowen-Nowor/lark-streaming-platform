@@ -24,12 +24,16 @@
 ```bash
 git clone https://github.com/Aowen-Nowor/lark-streaming-platform.git
 cd lark-streaming-platform
-npm install
-npm run typecheck
-npm test
+npm run verify        # node>=22 检查 → 依赖 → tsc --noEmit → vitest run
 ```
 
 测试不需要真实飞书凭证：`FakeTransport` 只实现引擎消费面，不发网络请求。
+真实端点另有一条入口（会往真实群发卡片，需显式确认）：
+
+```bash
+FEISHU_E2E_REAL=1 FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=xxx \
+FEISHU_CHAT_ID=oc_xxx npm run smoke
+```
 
 Hermes 薄壳（需要 Hermes 本机安装）：
 
