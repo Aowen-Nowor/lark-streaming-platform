@@ -817,9 +817,9 @@ export class StreamingEngine {
   }
 
   private codeOf(err: unknown): number {
-    return err instanceof Error && typeof (err as { code?: number }).code === "number"
-      ? (err as { code: number }).code
-      : 0;
+    if (typeof err !== "object" || err === null) return 0;
+    const code = (err as Record<string, unknown>).code;
+    return typeof code === "number" ? code : 0;
   }
 
   private armTimer(box: ChatBox, key: string, delaySec: number): void {

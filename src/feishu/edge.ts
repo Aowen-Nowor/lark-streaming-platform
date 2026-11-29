@@ -113,8 +113,8 @@ export class FeishuEdge {
         await this.onMessageEvent(data as unknown as Record<string, unknown>);
       },
       // 长连接不带回调；这里只防御：万一平台侧也推了卡片事件
-      "card.action.trigger": async (data) => {
-        await this.onCardAction(data as unknown as Record<string, unknown>);
+      "card.action.trigger": async (data: unknown) => {
+        await this.onCardAction(data as Record<string, unknown>);
       },
     });
     const ws = new Lark.WSClient({

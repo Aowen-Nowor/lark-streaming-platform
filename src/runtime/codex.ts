@@ -106,14 +106,14 @@ export class CodexRuntime extends BaseRuntime {
     });
   }
 
-  async steer(chatId: string, text: string): Promise<void> {
+  override async steer(chatId: string, text: string): Promise<void> {
     const rpc = await this.ensure();
     const threadId = this.threads.get(chatId);
     if (!threadId) throw new UnsupportedCapability("steer without session");
     await rpc.request("turn/steer", { threadId, input: [{ type: "text", text }] });
   }
 
-  async interrupt(chatId: string): Promise<void> {
+  override async interrupt(chatId: string): Promise<void> {
     const rpc = await this.ensure();
     const threadId = this.threads.get(chatId);
     if (!threadId) return;

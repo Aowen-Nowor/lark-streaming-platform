@@ -94,7 +94,7 @@ export class DshRuntime extends BaseRuntime {
     await rpc.request("session/prompt", { sessionId, prompt: input.text ?? "" });
   }
 
-  async respondInteraction(requestId: string, resolution: { choice?: string; text?: string }): Promise<void> {
+  override async respondInteraction(requestId: string, resolution: { choice?: string; text?: string }): Promise<void> {
     const resolve = this.pendingAsks.get(requestId);
     if (!resolve) return;
     this.pendingAsks.delete(requestId);

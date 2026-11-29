@@ -12,11 +12,8 @@ export const RATE_LIMIT_RETRY_DELAYS = [1.0, 3.0, 6.0] as const;
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export class NetworkError extends Error {
-  constructor(
-    message: string,
-    readonly cause?: unknown,
-  ) {
-    super(message);
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
     this.name = "NetworkError";
   }
 }

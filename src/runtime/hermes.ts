@@ -136,17 +136,17 @@ export class HermesRuntime extends BaseRuntime {
     });
   }
 
-  async steer(chatId: string, text: string): Promise<void> {
+  override async steer(chatId: string, text: string): Promise<void> {
     await this.ensure();
     this.sendRaw({ type: "steer", chat_id: chatId, text });
   }
 
-  async interrupt(chatId: string): Promise<void> {
+  override async interrupt(chatId: string): Promise<void> {
     await this.ensure();
     this.sendRaw({ type: "interrupt", chat_id: chatId });
   }
 
-  async respondInteraction(requestId: string, resolution: { choice?: string; text?: string }): Promise<void> {
+  override async respondInteraction(requestId: string, resolution: { choice?: string; text?: string }): Promise<void> {
     await this.ensure();
     this.sendRaw({ type: "interaction_response", request_id: requestId, choice: resolution.choice, text: resolution.text });
   }
