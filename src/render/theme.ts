@@ -1,6 +1,9 @@
 /**
  * 主题与文案 — 03-card-schema §3。i18n 双语（en 默认 content，zh_cn / zh_tw 共用简体文案），
  * 与飞书卡片 i18n 约定一致；品牌化只换 theme，不碰渲染代码。
+ * 图标 token：https://open.feishu.cn/document/feishu-cards/enumerations-for-icons
+ * 颜色值：https://open.feishu.cn/document/feishu-cards/enumerations-for-fields-related-to-color（2024-09-18 更新）
+ * header.template 与 text_tag 颜色是另两套枚举，勿混用。
  */
 
 export interface ToolIcon {

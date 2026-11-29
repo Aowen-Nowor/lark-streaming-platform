@@ -205,6 +205,46 @@ describe("折叠面板行样式", () => {
   });
 });
 
+function renderEnumRegressionCards(): Record<string, unknown>[] {
+  // 遍历全部默认工具映射，新增映射也必须接受白名单检查；额外覆盖未知工具回退。
+  const toolRows: PanelRow[] = [...Object.keys(DEFAULT_THEME.toolIcons), "unknown_tool"].map((toolName) => ({
+    kind: "tool", toolName, toolDetail: "工具详情", pending: false, durationMs: 1200,
+  }));
+  const state: RenderState = {
+    answer: "完整回答",
+    panelTitle: "agent loop",
+    panelRows: [
+      ...toolRows,
+      { kind: "thinking", roundIndex: 1, text: "检查仓库", roundFinalized: true },
+      { kind: "plan", planSteps: [
+        { id: "1", title: "读取", status: "done" },
+        { id: "2", title: "修改", status: "running" },
+        { id: "3", title: "验证", status: "pending" },
+      ] },
+      { kind: "file", filePath: "src/index.ts", additions: 2, deletions: 1 },
+      { kind: "subagent", text: "检查", subagentStatus: "done" },
+      { kind: "interim", text: "进度播报" },
+      { kind: "notice", level: "info", text: "提示" },
+      { kind: "notice", level: "warn", text: "警告" },
+      { kind: "notice", level: "error", text: "错误" },
+    ],
+    footer: { durationMs: 3200, model: "test", usage: { inputTokens: 10, outputTokens: 5 } },
+  };
+  const clarify = {
+    id: "regression-clarify", kind: "clarify" as const, question: "选哪个？",
+    options: [{ id: "0", label: "甲" }, { id: "1", label: "乙" }],
+  };
+  const approval = { id: "regression-approval", kind: "approval" as const, question: "允许执行吗？", detail: "ls" };
+  const cards = [renderFullCard(state, DEFAULT_THEME), renderSealedCard(state, DEFAULT_THEME)];
+  for (const interaction of [clarify, approval]) {
+    cards.push(renderInteractionPending(interaction, DEFAULT_THEME));
+    for (const status of ["confirmed", "denied", "expired", "unauthorized"] as const) {
+      cards.push(renderInteractionSettled(interaction, status, DEFAULT_THEME, "甲"));
+    }
+  }
+  return cards;
+}
+
 describe("官方图标 token 回归", () => {
   it("完整卡片及澄清/审批各状态的所有 standard_icon 都在固定白名单内", () => {
     // 用户逐项核对的官方 Enumerations for icons 清单（2026-07-21 更新）。
@@ -215,42 +255,7 @@ describe("官方图标 token 回归", () => {
       "resolve_filled", "close_filled", "app_outlined", "code_outlined",
       "doc_outlined", "edit_outlined", "language_outlined", "down_outlined", "ban_outlined",
     ]);
-    // 遍历全部默认工具映射，新增映射也必须接受白名单检查；额外覆盖未知工具回退。
-    const toolRows: PanelRow[] = [...Object.keys(DEFAULT_THEME.toolIcons), "unknown_tool"].map((toolName) => ({
-      kind: "tool", toolName, toolDetail: "工具详情", pending: false, durationMs: 1200,
-    }));
-    const state: RenderState = {
-      answer: "完整回答",
-      panelTitle: "agent loop",
-      panelRows: [
-        ...toolRows,
-        { kind: "thinking", roundIndex: 1, text: "检查仓库", roundFinalized: true },
-        { kind: "plan", planSteps: [
-          { id: "1", title: "读取", status: "done" },
-          { id: "2", title: "修改", status: "running" },
-          { id: "3", title: "验证", status: "pending" },
-        ] },
-        { kind: "file", filePath: "src/index.ts", additions: 2, deletions: 1 },
-        { kind: "subagent", text: "检查", subagentStatus: "done" },
-        { kind: "interim", text: "进度播报" },
-        { kind: "notice", level: "info", text: "提示" },
-        { kind: "notice", level: "warn", text: "警告" },
-        { kind: "notice", level: "error", text: "错误" },
-      ],
-      footer: { durationMs: 3200, model: "test", usage: { inputTokens: 10, outputTokens: 5 } },
-    };
-    const clarify = {
-      id: "icon-clarify", kind: "clarify" as const, question: "选哪个？",
-      options: [{ id: "0", label: "甲" }, { id: "1", label: "乙" }],
-    };
-    const approval = { id: "icon-approval", kind: "approval" as const, question: "允许执行吗？", detail: "ls" };
-    const cards = [renderFullCard(state, DEFAULT_THEME), renderSealedCard(state, DEFAULT_THEME)];
-    for (const interaction of [clarify, approval]) {
-      cards.push(renderInteractionPending(interaction, DEFAULT_THEME));
-      for (const status of ["confirmed", "denied", "expired", "unauthorized"] as const) {
-        cards.push(renderInteractionSettled(interaction, status, DEFAULT_THEME, "甲"));
-      }
-    }
+    const cards = renderEnumRegressionCards();
 
     const tokens: string[] = [];
     function collectIcons(value: unknown): void {
@@ -273,6 +278,52 @@ describe("官方图标 token 回归", () => {
     }
     // 防止测试漏掉某个白名单图标的渲染路径。
     expect(new Set(tokens)).toEqual(allowedTokens);
+  });
+});
+
+describe("官方颜色枚举回归", () => {
+  it("完整卡片及澄清/审批各状态的颜色字段都在 174 个官方枚举值内", () => {
+    // 用户从官方颜色枚举页逐项抄录（2024-09-18 更新），独立于主题维护。
+    // 基色与 -600 编码相同，但都是合法枚举值；不混入 header.template / text_tag 枚举。
+    const hues = [
+      "blue", "carmine", "green", "indigo", "lime", "orange", "purple",
+      "red", "sunflower", "turquoise", "violet", "wathet", "yellow",
+    ];
+    const shades = ["50", "100", "200", "300", "350", "400", "500", "600", "700", "800", "900"];
+    const allowedColors = new Set([
+      "bg-white", "white",
+      ...hues.flatMap((hue) => [hue, ...shades.map((shade) => `${hue}-${shade}`)]),
+      "grey", "grey-00", "grey-50", "grey-100", "grey-200", "grey-300", "grey-350", "grey-400",
+      "grey-500", "grey-600", "grey-650", "grey-700", "grey-800", "grey-900", "grey-950", "grey-1000",
+    ]);
+    expect(allowedColors.size).toBe(174);
+
+    const colors: unknown[] = [];
+    const fields = new Set<string>();
+    function collectColors(value: unknown, parentKey = ""): void {
+      if (Array.isArray(value)) {
+        value.forEach((item) => collectColors(item, parentKey));
+      } else if (value !== null && typeof value === "object") {
+        for (const [key, child] of Object.entries(value)) {
+          if ((key === "color" && (parentKey === "icon" || parentKey === "border"))
+            || key === "text_color" || key === "background_color") {
+            fields.add(key === "color" ? `${parentKey}.color` : key);
+            colors.push(child);
+          }
+          collectColors(child, key);
+        }
+      }
+    }
+    // 只抽取实际卡片 JSON 的颜色字段；工具映射键名 default 不是颜色。
+    collectColors(JSON.parse(JSON.stringify(renderEnumRegressionCards())));
+    expect(fields).toContain("icon.color");
+    expect(fields).toContain("border.color");
+    expect(colors.length).toBeGreaterThan(0);
+    for (const color of colors) {
+      expect(typeof color).toBe("string");
+      expect(allowedColors.has(color as string), `不在官方颜色枚举内的值: ${String(color)}`).toBe(true);
+    }
+    expect(new Set(colors)).toEqual(new Set(["grey", "blue", "green", "purple", "orange", "red", "turquoise"]));
   });
 });
 
