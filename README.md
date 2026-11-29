@@ -53,6 +53,30 @@ npm run dev
 在飞书里 @ 机器人发一条消息即可。卡片按钮的回调地址需要公网可达
 （`http://<host>:7810/v1/feishu/callback`，长连接不支持回调订阅）。
 
+## 真飞书验收（L3）
+
+离线全部验证（环境 → 依赖 → `tsc --noEmit` → `vitest run`）：
+
+```bash
+npm run verify
+```
+
+打真实端点（会往真实群发卡片，必须显式确认）：
+
+```bash
+export FEISHU_E2E_REAL=1
+export FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=xxx FEISHU_CHAT_ID=oc_xxx
+npm run smoke
+```
+
+`npm run smoke` 逐项打 PASS/FAIL 并以退出码收口，覆盖：`cardkit_create` →
+`send_card_to_chat` → 打字机三帧（间隔 ≥450ms，守卡级频控）→ 全量更新（面板）→
+关流式定稿（页脚）→ 原生文本兜底；可选 `FEISHU_DOMAIN=lark`、
+`FEISHU_ANCHOR_MESSAGE_ID=om_xxx`（多验一次 reply 锚定）。
+
+离线单测跑在假传输上，验证的是**语义**；真实端点行为（200850 / 300317 /
+200937 / 27000 字节预算）只有 `npm run smoke` 能确认，两者不可互相替代。
+
 Hermes 侧多一个 Python 薄壳：
 
 ```bash

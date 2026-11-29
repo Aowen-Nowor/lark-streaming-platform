@@ -9,6 +9,17 @@
 
 ## [Unreleased]
 
+- 验证工具（版本维持 0.0.1）—— 补齐「离线全量」与「真飞书冒烟」两条入口：
+  - `npm run verify`（`scripts/verify.sh`）：node ≥22 检查 → 依赖 → `tsc --noEmit`
+    → `vitest run`，一处跑完全部离线门禁，失败即非零退出
+  - `npm run smoke`（`scripts/smoke-feishu.ts`）：真飞书 L3 冒烟，逐项 PASS/FAIL +
+    退出码。覆盖 `cardkit_create` → `send_card_to_chat` → 打字机三帧（间隔下限
+    450ms 守卡级频控）→ 全量更新（面板）→ 关流式定稿（页脚 + 用量）→ 原生文本
+    兜底；可选 `FEISHU_ANCHOR_MESSAGE_ID` 加验 reply 锚定。必须 `FEISHU_E2E_REAL=1`
+    显式确认（脚本会往真实群发卡片），凭证只从 env 读，不落盘
+  - `tsconfig` 纳入 `scripts/`，冒烟脚本与实现同受类型检查；README 增「真飞书验收」
+    一节，写明离线单测（假传输验语义）与真环境冒烟（验端点怪癖）不可互相替代
+
 - **重构落地（R1：TypeScript 核心 + 飞书双向 + runtime 能力声明），版本维持 0.0.1**：
   旧 Python 实现整体迁到 `legacy/python/`（冻结 oracle，不参与构建）；核心改写为
   TypeScript，并补齐「入站」这一半。ADR：**D11**（语言 = TS 核心 + Python 薄壳）、

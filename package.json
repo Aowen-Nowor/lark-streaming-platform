@@ -8,6 +8,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "verify": "bash scripts/verify.sh",
+    "smoke": "tsx scripts/smoke-feishu.ts",
     "dev": "tsx src/cli.ts"
   },
   "dependencies": {
