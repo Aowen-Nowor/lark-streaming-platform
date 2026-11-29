@@ -152,7 +152,8 @@ export function isTransientError(e: unknown): boolean {
 }
 
 export function isRateLimitError(e: unknown): boolean {
-  return codeOf(e) === CODE.RATE_LIMIT;
+  const code = codeOf(e);
+  return code === CODE.RATE_LIMIT || code === CODE.CARD_RATE_LIMIT;
 }
 
 function httpHint(status?: number, bodySnippet?: string): string {

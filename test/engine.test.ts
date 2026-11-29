@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { StreamingEngine } from "../src/engine/engine.js";
 import { TurnPhase } from "../src/engine/state.js";
 import { FeishuError, CODE } from "../src/transport/errors.js";
-import type { FeishuTransport } from "../src/transport/client.js";
+import { FeishuTransport } from "../src/transport/client.js";
 import { FakeTransport, frame } from "./helpers.js";
 
 function make(): { engine: StreamingEngine; transport: FakeTransport; clock: { t: number } } {
@@ -18,6 +18,40 @@ function make(): { engine: StreamingEngine; transport: FakeTransport; clock: { t
 }
 
 describe("完整回合", () => {
+  it("200937 传输退避成功后引擎继续流式并定稿，不降级", async () => {
+    let streamAttempts = 0;
+    const delay = vi.fn(async (_ms: number) => undefined);
+    const mockFetch = vi.fn<typeof fetch>(async (url) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/auth/v3/tenant_access_token/internal")) {
+        return Response.json({ code: 0, tenant_access_token: "token", expire: 7200 });
+      }
+      if (path.endsWith("/content") && ++streamAttempts <= 3) {
+        return Response.json({ code: CODE.CARD_RATE_LIMIT, msg: "card updated too frequently" });
+      }
+      return Response.json({ code: 0, data: { card_id: "card-1", message_id: "message-1" } });
+    });
+    const transport = new FeishuTransport(
+      { appId: "app-id", appSecret: "app-secret" },
+      { fetch: mockFetch, retry: { delay } },
+    );
+    const engine = new StreamingEngine(transport, {
+      settings: { clarifyWindowSec: 0, panelFlushSec: 0, gcSweepSec: 300 },
+      logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+    });
+    try {
+      expect((await engine.submit(frame("turn.start"))).verdict).toBe("consumed");
+      expect((await engine.submit(frame("answer.delta", { delta: "你好" }))).verdict).toBe("consumed");
+      expect((await engine.submit(frame("answer.final", { text: "你好世界" }))).verdict).toBe("consumed");
+      expect(delay.mock.calls).toEqual([[1000], [3000], [6000]]);
+      expect(transport.counts.cardkit_stream_element).toBeGreaterThanOrEqual(4);
+      expect(transport.counts.cardkit_update).toBeGreaterThanOrEqual(1);
+      expect(transport.counts.send_text).toBeUndefined();
+    } finally {
+      await engine.close();
+    }
+  });
+
   it("turn.start → delta → 面板 → final：恰好一卡、定稿关流式", async () => {
     const { engine, transport } = make();
     const start = await engine.submit(frame("turn.start", { title: "任务" }));

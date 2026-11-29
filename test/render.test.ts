@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   ANSWER_ELEMENT_ID,
   DEFAULT_THEME,
+  FOOTER_ELEMENT_ID,
+  buildPanelRow,
   PANEL_ELEMENT_ID,
   STOP_BUTTON_ID,
   cardShell,
@@ -48,14 +50,18 @@ describe("卡片三产物", () => {
   it("定稿卡：关流式 + 有页脚 + 无停止按钮", () => {
     const state: RenderState = {
       answer: "终值",
-      panelRows: [],
-      panelTitle: "",
+      panelRows: [{ kind: "thinking", text: "检查目录", roundFinalized: true }],
+      panelTitle: "L3 smoke",
       footer: { durationMs: 3200, model: "claude", usage: { inputTokens: 10, outputTokens: 5 } },
     };
     const card = renderSealedCard(state, DEFAULT_THEME);
     expect((card.config as { streaming_mode: boolean }).streaming_mode).toBe(false);
     expect(elementIds(card)).not.toContain(STOP_BUTTON_ID);
     expect(JSON.stringify(card)).toContain("tokens");
+    const elements = (card.body as { elements: Record<string, unknown>[] }).elements;
+    expect(elements[3]).toMatchObject({ tag: "markdown", element_id: FOOTER_ELEMENT_ID });
+    expect(elements[3]?.content).toContain("claude");
+    expect(JSON.stringify(card)).not.toContain('"tag":"note"');
   });
 });
 
@@ -93,6 +99,54 @@ describe("markdown 卫生化", () => {
   it("默认剥 <at>，显式放开则保留", () => {
     expect(sanitizeMarkdown("你好 <at id=all></at>大家")).not.toContain("<at");
     expect(sanitizeMarkdown("<at id=all></at>", { allowAtUsers: true })).toContain("<at");
+  });
+
+  const at = '<at id=all></at><at user_id="ou_x">user</at><AT id=all/>';
+  const rows: PanelRow[] = [
+    { kind: "thinking", text: `保留${at}` },
+    { kind: "interim", text: `保留${at}` },
+    { kind: "notice", text: `保留${at}` },
+    { kind: "tool", toolName: "terminal", toolDetail: `保留${at}` },
+    { kind: "file", filePath: `保留${at}` },
+    { kind: "plan", planSteps: [{ id: "1", title: `保留${at}`, status: "done" }] },
+    { kind: "subagent", text: `保留${at}`, subagentStatus: at },
+  ];
+  it.each(rows)("面板 $kind 输出默认剥除 at", (row) => {
+    const rendered = JSON.stringify(buildPanelRow(row, DEFAULT_THEME));
+    expect(rendered).not.toMatch(/<at\b/i);
+    expect(rendered).toContain("保留");
+  });
+
+  it("面板在截断前剥除 at，防止截出未闭合标签", () => {
+    for (const kind of ["thinking", "tool"] as const) {
+      const text = "x".repeat(190) + '<at user_id="ou_x">' + "y".repeat(600) + "</at>保留";
+      const rendered = JSON.stringify(buildPanelRow({ kind, text, toolDetail: text }, DEFAULT_THEME));
+      expect(rendered).not.toMatch(/<at\b/i);
+      expect(rendered).toContain("保留");
+    }
+  });
+
+  it("澄清标题、问题、选项和终态答案默认剥除 at，保留 markdown 转义", () => {
+    const interaction = {
+      id: "at-test", kind: "clarify" as const,
+      title: `标题*${at}`, question: `问题*${at}`,
+      options: [{ id: "0", label: `选项*${at}` }],
+    };
+    const pending = renderInteractionPending(interaction, DEFAULT_THEME);
+    const elements = (pending.body as { elements: Record<string, unknown>[] }).elements;
+    // plain_text 控件不解释 at；只检查 markdown 内容。
+    for (const element of elements) {
+      const text = element.text as { tag?: string; content?: string } | undefined;
+      if (element.tag === "markdown" || text?.tag === "lark_md") {
+        expect(String(element.content ?? text?.content)).not.toMatch(/<at\b/i);
+        expect(String(element.content ?? text?.content)).toContain("\\*");
+      }
+    }
+    for (const state of ["confirmed", "denied", "expired", "unauthorized"] as const) {
+      const settled = renderInteractionSettled(interaction, state, DEFAULT_THEME, `回答*${at}`);
+      expect(JSON.stringify(settled)).not.toMatch(/<at\b/i);
+      expect(JSON.stringify(settled)).toContain("回答");
+    }
   });
 
   it("表格超限降级为代码块（保内容）", () => {

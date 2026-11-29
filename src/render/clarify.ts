@@ -9,7 +9,7 @@
  */
 
 import { escapeInline, cardShell } from "./elements.js";
-import { escapeMd } from "./md.js";
+import { escapeMd, sanitizeMarkdown } from "./md.js";
 import { i18nText, t, textEn, type Theme } from "./theme.js";
 import type { Interaction, InteractionResolution } from "../protocol/types.js";
 
@@ -52,9 +52,9 @@ export function renderInteractionPending(interaction: Interaction, theme: Theme)
   elements.push({
     tag: "div",
     icon: { tag: "standard_icon", token: interaction.kind === "approval" ? "lock_outlined" : "info_outlined", size: "20px 20px", color: interaction.kind === "approval" ? "orange" : "blue" },
-    text: { tag: "lark_md", content: `**${escapeMd(interaction.title ?? textEn(theme, titleKey))}**` },
+    text: { tag: "lark_md", content: `**${escapeMd(sanitizeMarkdown(interaction.title ?? textEn(theme, titleKey)))}**` },
   });
-  elements.push({ tag: "div", text: { tag: "lark_md", content: escapeMd(interaction.question) } });
+  elements.push({ tag: "div", text: { tag: "lark_md", content: escapeMd(sanitizeMarkdown(interaction.question)) } });
   if (interaction.detail) {
     elements.push({ tag: "markdown", content: "```\n" + escapeInline(interaction.detail).slice(0, 2000) + "\n```" });
   }
@@ -76,7 +76,7 @@ export function renderInteractionPending(interaction: Interaction, theme: Theme)
   }
 
   if (interaction.options?.length) {
-    const lines = interaction.options.map((o, i) => `${String.fromCharCode(65 + i)}. ${escapeMd(o.label)}`);
+    const lines = interaction.options.map((o, i) => `${String.fromCharCode(65 + i)}. ${escapeMd(sanitizeMarkdown(o.label))}`);
     elements.push({ tag: "markdown", content: lines.join("\n") });
     elements.push({
       tag: "select_static",
@@ -117,7 +117,7 @@ export function renderInteractionSettled(
   theme: Theme,
   selected = "",
 ): Record<string, unknown> {
-  const question = interaction ? escapeMd(interaction.question) : "";
+  const question = interaction ? escapeMd(sanitizeMarkdown(interaction.question)) : "";
   const elements: Record<string, unknown>[] = [];
   const icon =
     state === "confirmed"
@@ -135,7 +135,7 @@ export function renderInteractionSettled(
     });
   }
   if (selected) {
-    const [en, zh] = t(theme, "clarify_selected", escapeMd(selected));
+    const [en, zh] = t(theme, "clarify_selected", escapeMd(sanitizeMarkdown(selected)));
     elements.push({ tag: "div", text: { tag: "lark_md", content: en, i18n_content: { zh_cn: zh, en_us: en } } });
   }
   const key =

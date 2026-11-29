@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { FeishuTransport } from "../src/transport/client.js";
 import {
   CODE,
   FeishuError,
@@ -15,6 +16,86 @@ import { callWithSeqRecovery, isSeqConflict } from "../src/transport/seq.js";
 
 const noSleep = async (): Promise<void> => undefined;
 
+describe("tenant token", () => {
+  it("读取顶层 token 和 expire，用于鉴权并按有效期刷新缓存", async () => {
+    let now = 0;
+    let tokenRequests = 0;
+    const mockFetch = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).endsWith("/auth/v3/tenant_access_token/internal")) {
+        tokenRequests += 1;
+        return Response.json({
+          code: 0,
+          msg: "ok",
+          tenant_access_token: `token-${tokenRequests}`,
+          expire: 600,
+        });
+      }
+      return Response.json({ code: 0, data: { message_id: "message-1" } });
+    });
+    const transport = new FeishuTransport(
+      { appId: "app-id", appSecret: "app-secret" },
+      { fetch: mockFetch, now: () => now },
+    );
+
+    await expect(transport.sendText("chat-1", "hello")).resolves.toBe("message-1");
+    expect(mockFetch.mock.calls[1]?.[1]?.headers).toMatchObject({ Authorization: "Bearer token-1" });
+
+    now = 299_999; // expire=600 秒，提前 300 秒刷新。
+    await transport.sendText("chat-1", "cached");
+    expect(tokenRequests).toBe(1);
+    expect(mockFetch.mock.calls[2]?.[1]?.headers).toMatchObject({ Authorization: "Bearer token-1" });
+
+    now = 300_000;
+    await transport.sendText("chat-1", "refreshed");
+    expect(tokenRequests).toBe(2);
+    expect(mockFetch.mock.calls[4]?.[1]?.headers).toMatchObject({ Authorization: "Bearer token-2" });
+  });
+});
+
+describe("IM uuid 幂等", () => {
+  it.each(["sendCardByIdToChat", "replyCardById", "sendText"] as const)(
+    "%s 在网络/瞬态重试和 token 刷新间复用 uuid，下一次投递换新 uuid",
+    async (method) => {
+      const requests: { url: URL; body: Record<string, unknown> }[] = [];
+      let tokenRequests = 0;
+      const mockFetch = vi.fn<typeof fetch>(async (url, init) => {
+        if (String(url).endsWith("/auth/v3/tenant_access_token/internal")) {
+          tokenRequests += 1;
+          return Response.json({ code: 0, tenant_access_token: `token-${tokenRequests}`, expire: 7200 });
+        }
+        requests.push({ url: new URL(String(url)), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+        if (requests.length === 1) throw new TypeError("connection reset after delivery");
+        if (requests.length === 2) return Response.json({ code: 2200, msg: "transient" });
+        if (requests.length === 3) return Response.json({ code: 99991663, msg: "token expired" });
+        return Response.json({ code: 0, data: { message_id: "message-1" } });
+      });
+      const transport = new FeishuTransport(
+        { appId: "app-id", appSecret: "app-secret" },
+        { fetch: mockFetch, retry: { delay: noSleep } },
+      );
+      await expect(transport[method]("target-1", "content-1")).resolves.toBe("message-1");
+      expect(tokenRequests).toBe(2);
+      expect(requests).toHaveLength(4);
+      const keys = requests.map(({ url, body }) => method === "replyCardById" ? body.uuid : url.searchParams.get("uuid"));
+      expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+      expect(new Set(keys).size).toBe(1);
+      for (const { url, body } of requests) {
+        if (method === "replyCardById") {
+          expect(url.pathname).toBe("/open-apis/im/v1/messages/target-1/reply");
+          expect(url.searchParams.has("uuid")).toBe(false);
+        } else {
+          expect(url.searchParams.get("receive_id_type")).toBe("chat_id");
+          expect(body).not.toHaveProperty("uuid");
+        }
+        expect(body.msg_type).toBe(method === "sendText" ? "text" : "interactive");
+      }
+      await transport[method]("target-1", "content-1");
+      const last = requests.at(-1)!;
+      expect(method === "replyCardById" ? last.body.uuid : last.url.searchParams.get("uuid")).not.toBe(keys[0]);
+    },
+  );
+});
+
 describe("错误分类（知识冻结原样）", () => {
   it("200860 体积超限不重试，即使它在瞬态集合之外", () => {
     expect(isTransientError(new FeishuError("too big", CODE.CARD_SIZE))).toBe(false);
@@ -26,10 +107,10 @@ describe("错误分类（知识冻结原样）", () => {
     expect(isTransientError(new FeishuError("ErrCode: 1663", CODE.CONTENT_FAILED))).toBe(true);
   });
 
-  it("200937 卡级频控与 99991400 都算瞬态但限频分道", () => {
+  it("200937 卡级频控与 99991400 都走限频退避", () => {
     expect(isTransientError(new FeishuError("frequent", CODE.CARD_RATE_LIMIT))).toBe(true);
     expect(isRateLimitError(new FeishuError("rate", CODE.RATE_LIMIT))).toBe(true);
-    expect(isRateLimitError(new FeishuError("frequent", CODE.CARD_RATE_LIMIT))).toBe(false);
+    expect(isRateLimitError(new FeishuError("frequent", CODE.CARD_RATE_LIMIT))).toBe(true);
   });
 
   it("只有锚点确定性失效才允许换通道（Q10）", () => {
@@ -68,6 +149,17 @@ describe("parseApiResponse", () => {
 });
 
 describe("retryTransient", () => {
+  it.each([CODE.CARD_RATE_LIMIT, CODE.RATE_LIMIT])("%i 按 1/3/6 秒退避", async (code) => {
+    const delay = vi.fn(noSleep);
+    let attempts = 0;
+    await expect(retryTransient("limited", async () => {
+      attempts += 1;
+      throw new FeishuError("frequent", code);
+    }, { delay })).rejects.toMatchObject({ code });
+    expect(attempts).toBe(4);
+    expect(delay.mock.calls).toEqual([[1000], [3000], [6000]]);
+  });
+
   it("瞬态两次后成功（共 3 次调用）", async () => {
     let n = 0;
     const value = await retryTransient(

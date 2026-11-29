@@ -6,6 +6,8 @@
  * 语义；官方 SDK 只用来收事件（长连接），见 src/feishu/edge.ts。
  */
 
+import { randomUUID } from "node:crypto";
+
 import { assertCardSize, measureCardBytes } from "./budget.js";
 import {
   CODE,
@@ -93,6 +95,7 @@ export class FeishuTransport {
       { app_id: this.creds.appId, app_secret: this.creds.appSecret },
       "token",
       false,
+      "root",
     )) as { tenant_access_token?: string; expire?: number } | undefined;
     const token = data?.tenant_access_token;
     if (!token) throw new FeishuError("token: response missing tenant_access_token");
@@ -113,6 +116,7 @@ export class FeishuTransport {
     body: unknown,
     operation: string,
     authorized = true,
+    responseShape: "data" | "root" = "data",
   ): Promise<unknown> {
     const headers: Record<string, string> = { "Content-Type": "application/json; charset=utf-8" };
     if (authorized) headers.Authorization = `Bearer ${await this.tenantToken()}`;
@@ -134,7 +138,9 @@ export class FeishuTransport {
       payload = text;
     }
     this.counts[operation] = (this.counts[operation] ?? 0) + 1;
-    return parseApiResponse(payload, operation, res.headers.get("x-tt-logid") ?? "", res.status, text);
+    const data = parseApiResponse(payload, operation, res.headers.get("x-tt-logid") ?? "", res.status, text);
+    // token 端点的成功字段在顶层；仍先复用通用业务码校验。
+    return responseShape === "root" ? payload : data;
   }
 
   /** 单次逻辑调用（不含自动重试；重试由 retryTransient 在外层做） */
@@ -216,6 +222,7 @@ export class FeishuTransport {
   }
 
   // ── IM ──────────────────────────────────────────────────────────────────
+  // 幂等键在逻辑投递入口生成一次；request 的重试与 token 刷新复用同一 URL/body。
 
   private static cardContent(cardId: string): string {
     return JSON.stringify({ type: "card", data: { card_id: cardId } });
@@ -224,7 +231,7 @@ export class FeishuTransport {
   async sendCardByIdToChat(chatId: string, cardId: string): Promise<string> {
     const data = (await this.request(
       "POST",
-      "/im/v1/messages?receive_id_type=chat_id",
+      `/im/v1/messages?receive_id_type=chat_id&uuid=${randomUUID()}`,
       { receive_id: chatId, msg_type: "interactive", content: FeishuTransport.cardContent(cardId) },
       "send_card",
     )) as { message_id?: string } | undefined;
@@ -236,7 +243,7 @@ export class FeishuTransport {
     const data = (await this.request(
       "POST",
       `/im/v1/messages/${messageId}/reply`,
-      { msg_type: "interactive", content: FeishuTransport.cardContent(cardId) },
+      { msg_type: "interactive", content: FeishuTransport.cardContent(cardId), uuid: randomUUID() },
       "reply_card",
     )) as { message_id?: string } | undefined;
     if (!data?.message_id) throw new FeishuError("reply_card: response missing message_id");
@@ -253,7 +260,7 @@ export class FeishuTransport {
   async sendText(chatId: string, text: string): Promise<string> {
     const data = (await this.request(
       "POST",
-      "/im/v1/messages?receive_id_type=chat_id",
+      `/im/v1/messages?receive_id_type=chat_id&uuid=${randomUUID()}`,
       { receive_id: chatId, msg_type: "text", content: JSON.stringify({ text }) },
       "send_text",
     )) as { message_id?: string } | undefined;

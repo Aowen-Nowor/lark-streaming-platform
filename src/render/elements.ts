@@ -6,6 +6,7 @@
  * 持有的原值里（clarify.ts 同源）。
  */
 
+import { sanitizeMarkdown } from "./md.js";
 import { LOCALES, iconFor, i18nText, titleFor, type Theme } from "./theme.js";
 import type { FooterStats, PanelRow } from "./state.js";
 
@@ -44,7 +45,7 @@ function planLines(row: PanelRow): string {
   const done = steps.filter((s) => s.status === "done" || s.status === "completed").length;
   const lines = steps.map((s) => {
     const mark = s.status === "done" || s.status === "completed" ? "✓" : s.status === "running" ? "◐" : "○";
-    return `${mark} ${s.title}`;
+    return `${mark} ${escapeInline(s.title)}`;
   });
   return [`**${done}/${steps.length}**`, ...lines].join("\n");
 }
@@ -55,8 +56,8 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
     const icon = iconFor(theme, row.toolName ?? "");
     const title = titleFor(theme, row.toolName ?? "");
     const status = rowStatus(row, theme);
-    const detail = (row.toolDetail ?? "").slice(0, 200);
-    const content = `**${escapeInline(title)}**${status ? ` · ${status}` : ""}${detail ? `\n${escapeInline(detail)}` : ""}`;
+    const detail = escapeInline(row.toolDetail ?? "").slice(0, 200);
+    const content = `**${escapeInline(title)}**${status ? ` · ${status}` : ""}${detail ? `\n${detail}` : ""}`;
     return {
       tag: "div",
       icon: { tag: "standard_icon", token: icon.token, size: "16px 16px", ...(icon.color ? { color: icon.color } : {}) },
@@ -68,7 +69,7 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
     const elapsed = row.roundElapsedMs ? ` · ${formatDuration(row.roundElapsedMs)}` : "";
     return {
       tag: "div",
-      text: { tag: "lark_md", content: `${head}${elapsed}\n${escapeInline((row.text ?? "").slice(0, 600))}`.trim() },
+      text: { tag: "lark_md", content: `${head}${elapsed}\n${escapeInline(row.text ?? "").slice(0, 600)}`.trim() },
     };
   }
   if (row.kind === "file") {
@@ -91,12 +92,12 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
       tag: "div",
       text: {
         tag: "lark_md",
-        content: `**${escapeInline(row.text ?? "subagent")}**${row.subagentStatus ? ` · ${row.subagentStatus}` : ""}`,
+        content: `**${escapeInline(row.text ?? "subagent")}**${row.subagentStatus ? ` · ${escapeInline(row.subagentStatus)}` : ""}`,
       },
     };
   }
   const levelIcon = row.level === "warn" ? "⚠️ " : row.level === "error" ? "⛔ " : "💬 ";
-  return { tag: "div", text: { tag: "lark_md", content: levelIcon + escapeInline((row.text ?? "").slice(0, 600)) } };
+  return { tag: "div", text: { tag: "lark_md", content: levelIcon + escapeInline(row.text ?? "").slice(0, 600) } };
 }
 
 /** 面板容器（懒渲染：无行时整块不出现） */
@@ -107,7 +108,7 @@ export function buildPanelElement(rows: PanelRow[], theme: Theme, title: string)
     element_id: PANEL_ELEMENT_ID,
     expanded: true,
     header: {
-      title: { tag: "markdown", content: title || theme.panelTitleDefault },
+      title: { tag: "markdown", content: sanitizeMarkdown(title || theme.panelTitleDefault) },
       vertical_align: "center",
       icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
       icon_position: "right",
@@ -140,7 +141,7 @@ export function buildFooterElements(stats: FooterStats, theme: Theme): Record<st
   if (stats.isAborted) parts.push(`**${textEn(theme, "stopped")}**${stats.abortReason ? ` · ${stats.abortReason}` : ""}`);
   if (stats.isError) parts.push(`**${textEn(theme, "status_failed")}**`);
   if (parts.length) {
-    out.push({ tag: "note", element_id: FOOTER_ELEMENT_ID, elements: [{ tag: "plain_text", content: parts.join(" · ") }] });
+    out.push({ tag: "markdown", element_id: FOOTER_ELEMENT_ID, content: sanitizeMarkdown(parts.join(" · ")) });
   }
   return out;
 }
@@ -169,7 +170,7 @@ export function enforceElementLimit(
 }
 
 export function escapeInline(text: string): string {
-  return text.replace(/\r/g, "");
+  return sanitizeMarkdown(text).replace(/\r/g, "");
 }
 
 /** 卡壳（CardKit 2.0） */
