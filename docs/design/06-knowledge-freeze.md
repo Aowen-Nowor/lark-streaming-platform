@@ -79,3 +79,27 @@
 | `<at>` 标签真实渲染 | 已默认剥离；若要支持 @人需真机确认渲染与权限 |
 | uuid 去重 | 已补：每次逻辑投递生成一次 `uuid`，所有重试复用；send 走 query param，reply 走 body，单测覆盖 |
 | 200937 真火退避 | mock 已覆盖，真机退避曲线待测 |
+
+## 6. 飞书回调订阅结论纠正（2026-11-29）
+
+- **旧结论**：「长连接不支持回调订阅，卡片按钮必须走 HTTP 回调地址」。
+- **错在哪**：把老版 `card.action.trigger_v1` / message card return 的限制
+  错套到了新版 `card.action.trigger`，也忽略了后台「事件订阅」与「回调配置」
+  是独立两处配置。
+- **新结论**：企业自建应用可在「事件订阅」选长连接接收 `im.message.receive_v1`，
+  另在「回调配置」选长连接并添加 `card.action.trigger`。无需公网 IP、域名或
+  内网穿透；HTTP 端点保留为后台选 webhook 的应用的备用入口。老版回调仍只能
+  走 HTTP。长连接回调须在 3 秒内处理，集群模式不广播，每应用最多 50 条连接；
+  本项目因状态在内存，仍要求同一 app 凭证单实例持连接。
+- **来源**：飞书官方 [Receive callbacks through websocket](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/callback-subscription/configure-callback-request-address)；
+  本地 `@larksuiteoapi/node-sdk` **1.77.0** 的 `types/index.d.ts`：
+  `WSClient.start(params: { eventDispatcher: EventDispatcher }): Promise<void>`，
+  另有用于 webhook 的 `CardActionHandler`。
+- **SDK 代码核查**：`DataCache.mergeData` 按 seq 拼接分片并 JSON.parse，原样返回
+  `{ schema, header, event }`；`WSClient.handleEventData` 对 type=event 的帧调用
+  `EventDispatcher.invoke(mergedData, { needCheck: false })`；其 `RequestHandle.parse`
+  将 v2 对象按 `{ ...rest, ...header, ...event }` 展平后交给注册 handler。
+  因此 WS handler 应读顶层 `action` / `operator` / `context.open_chat_id`，
+  HTTP 原始体仍读 `event.*`。SDK 等 handler 完成后才发送 ACK，Edge 必须后台
+  处理交互和控制，不等待业务 Promise。`test/edge.test.ts` 覆盖真实 SDK 分片分发、
+  展平解析、未完成业务下的 ACK 以及 HTTP 备用入口回归。

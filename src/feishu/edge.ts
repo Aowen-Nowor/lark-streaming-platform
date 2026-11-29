@@ -2,8 +2,9 @@
  * Feishu Edge — 入站（长连接 + 卡片回调）+ 出站装配（01-protocol §3）。
  *
  * 三条必须知道的飞书事实（决定本文件形状）：
- * 1. 长连接（WSClient）**只支持事件订阅，不支持回调订阅** → 卡片按钮必须走
- *    HTTP 回调地址；所以 Edge 同时跑长连接与一个极小的 HTTP 端点。
+ * 1. 企业自建应用的新版 card.action.trigger 支持长连接：后台「回调配置」也须
+ *    选择长连接并订阅该回调，无需公网 IP；HTTP 端点保留为 webhook 备用入口。
+ *    老版 card.action.trigger_v1 / message card return 仍只能走 HTTP。
  * 2. 长连接要求 **3 秒内**处理完，否则平台重推 → 入站只做解析/去重/入队，
  *    立刻返回，agent 跑多久都与它无关。
  * 3. 长连接是集群模式、不广播：同一 app 的多实例只有一个收到事件 → 部署
@@ -102,7 +103,7 @@ export class FeishuEdge {
     return this.client;
   }
 
-  /** 启动长连接（事件订阅） */
+  /** 启动长连接（消息事件 + 新版卡片回调） */
   async startLongConnection(): Promise<void> {
     if (this.opts.longConnection === false) return;
     const dispatcher = new Lark.EventDispatcher({
@@ -112,7 +113,7 @@ export class FeishuEdge {
       "im.message.receive_v1": async (data) => {
         await this.onMessageEvent(data as unknown as Record<string, unknown>);
       },
-      // 长连接不带回调；这里只防御：万一平台侧也推了卡片事件
+      // 后台「回调配置」选长连接并添加 card.action.trigger 后，由同一 dispatcher 接收
       "card.action.trigger": async (data: unknown) => {
         await this.onCardAction(data as Record<string, unknown>);
       },
@@ -127,7 +128,7 @@ export class FeishuEdge {
     this.log.info("[edge] Feishu long connection started");
   }
 
-  /** 启动卡片回调 HTTP 端点（按钮点击唯一入口） */
+  /** 启动卡片回调 HTTP 备用端点（供后台选择 webhook 的应用使用） */
   async startCallbacks(): Promise<void> {
     const port = this.opts.callbackPort ?? 7810;
     const path = this.opts.callbackPath ?? CALLBACK_PATH;
@@ -205,14 +206,32 @@ export class FeishuEdge {
   }
 
   private async onCardAction(data: Record<string, unknown>): Promise<void> {
-    const event = (data.event ?? {}) as Record<string, unknown>;
+    // SDK EventDispatcher 将 v2 header/event 展平；HTTP 入口保留原始 event 包装。
+    const event = (data.event ?? data) as Record<string, unknown>;
     const action = (event.action ?? {}) as Record<string, unknown>;
     const value = (action.value ?? {}) as Record<string, unknown>;
     const operator = ((event.operator as Record<string, unknown>) ?? {}).open_id;
-    const chatId = typeof event.chat_id === "string" ? String(event.chat_id) : "";
+    const context = (event.context ?? {}) as Record<string, unknown>;
+    const chatId =
+      typeof context.open_chat_id === "string"
+        ? context.open_chat_id
+        : typeof event.chat_id === "string"
+          ? event.chat_id
+          : typeof event.open_chat_id === "string"
+            ? event.open_chat_id
+            : "";
 
     if (typeof value.lsp_control === "string") {
-      if (chatId) await this.opts.onControl(chatId, String(value.lsp_control), typeof operator === "string" ? operator : undefined);
+      // SDK 在 handler 返回后才发 ACK；控制操作也不阻塞 3 秒应答窗口。
+      if (chatId) {
+        void Promise.resolve()
+          .then(() => this.opts.onControl(
+            chatId, String(value.lsp_control), typeof operator === "string" ? operator : undefined,
+          ))
+          .catch((err: unknown) => {
+            this.log.error(`[edge] control failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+      }
       return;
     }
     const requestId =
@@ -230,10 +249,15 @@ export class FeishuEdge {
           : undefined;
     const inputValue = typeof action.input_value === "string" ? String(action.input_value) : undefined;
     const option = typeof action.option === "string" ? String(action.option) : undefined;
-    await this.opts.onInteraction(requestId, {
-      choice: choice ?? (option ? `option:${option}` : undefined),
-      text: inputValue,
-    });
+    // 立刻返回（WS / HTTP 同为 3 秒红线），异步失败只记日志，不拖延 ACK。
+    void Promise.resolve()
+      .then(() => this.opts.onInteraction(requestId, {
+        choice: choice ?? (option ? `option:${option}` : undefined),
+        text: inputValue,
+      }))
+      .catch((err: unknown) => {
+        this.log.error(`[edge] interaction failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
   }
 
   // ── HTTP（卡片回调）─────────────────────────────────────────────────────

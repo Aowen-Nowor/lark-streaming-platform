@@ -43,5 +43,6 @@ cat <<'EOF'
 HTTP / 长连接联调：
   export LSP_AGENT=codex        # 或 dsh / hermes
   npm run dev
-  卡片按钮回调需要公网可达：http://<host>:7810/v1/feishu/callback
+  后台「事件订阅」与「回调配置」分别选长连接，订阅 im.message.receive_v1 / card.action.trigger。
+  新版回调无需公网 IP；HTTP 备用（后台选 webhook）才需公网可达：http://<host>:7810/v1/feishu/callback
 EOF

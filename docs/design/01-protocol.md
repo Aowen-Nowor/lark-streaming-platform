@@ -138,7 +138,11 @@ interface Interaction {
    返回；agent 跑多久无关。
 2. **长连接是集群模式、不广播** → 同一 app 凭证只能有一个实例持连接（部署契约，
    见 `04-session.md`）。
-3. **长连接不支持回调订阅** → 卡片按钮必须走 HTTP 回调地址
-   （`POST /v1/feishu/callback`），验签 `verification_token` + 可选 `encrypt_key`
-   解密；未配 token 时端点恒 503。
+3. **新版 `card.action.trigger` 支持长连接（仅企业自建应用）** → 后台「事件订阅」
+   选长连接接收 `im.message.receive_v1`；另在「回调配置」选长连接并订阅
+   `card.action.trigger`，无需公网 IP、域名或内网穿透。HTTP 端点
+   （`POST /v1/feishu/callback`）保留为后台选择 webhook 的应用的备用入口，
+   验签 `verification_token` + 可选 `encrypt_key` 解密；未配 token 时端点恒 503。
+   老版 `card.action.trigger_v1` / message card return 仍只能走 HTTP。
+   长连接回调同样须在 3 秒内处理；每个应用最多 50 条长连接。
 4. **消息可能重推** → 按 `message_id` 去重（TTL 10 分钟，上限 4096 条）。

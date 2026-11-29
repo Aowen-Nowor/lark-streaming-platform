@@ -24,7 +24,7 @@ OpenClaw）→ agent 的流式输出实时渲染成飞书卡片：打字机正�
 ## 架构
 
 ```
-飞书（长连接事件 + 卡片回调 HTTP）
+飞书（长连接：消息事件 + 新版卡片回调；HTTP 回调备用）
    │
    ▼  src/feishu/      归一化入站、去重、@门控、命令解析
    ▼  src/session/     chat ↔ agent 绑定、/agent /new /stop
@@ -45,13 +45,21 @@ npm run typecheck && npm test
 
 export FEISHU_APP_ID=cli_xxx
 export FEISHU_APP_SECRET=xxx
-export FEISHU_VERIFICATION_TOKEN=xxx      # 卡片按钮回调验签
+export FEISHU_VERIFICATION_TOKEN=xxx      # HTTP 备用回调验签
 export LSP_AGENT=codex                    # codex | dsh | hermes
 npm run dev
 ```
 
-在飞书里 @ 机器人发一条消息即可。卡片按钮的回调地址需要公网可达
-（`http://<host>:7810/v1/feishu/callback`，长连接不支持回调订阅）。
+企业自建应用在飞书后台分别配置两处：
+
+- 「事件订阅」选择长连接，订阅 `im.message.receive_v1`；
+- 「回调配置」也选择长连接，添加新版 `card.action.trigger`。
+
+然后在飞书里 @ 机器人发一条消息即可。长连接无需公网 IP、域名或内网穿透。
+HTTP 回调端点 `http://<host>:7810/v1/feishu/callback` 保留为备用，供后台选择
+webhook 的应用使用，此时才需要公网可达的地址（本地监听需反代或隧道）。
+老版 `card.action.trigger_v1` / message card return 仍只能走 HTTP。
+长连接回调须在 3 秒内处理；同一应用为集群模式、不广播，最多 50 条长连接。
 
 ## 真飞书验收（L3）
 

@@ -4,12 +4,12 @@
 
 ## 1. FeishuEdge
 
-**入站两条通道，缺一不可**（这是飞书的产品行为，不是我们的设计选择）：
+**长连接接收消息与新版卡片回调，HTTP 保留为备用入口**：
 
 | 通道 | 承载 | 约束 |
 |------|------|------|
-| 长连接 `WSClient` | 消息事件（`im.message.receive_v1`） | **只支持事件订阅，不支持回调订阅** |
-| HTTP 回调 `/v1/feishu/callback` | 卡片按钮（`card.action.trigger`） | 需要公网可达或反代；验签 + 可选解密 |
+| 长连接 `WSClient` | 消息事件 `im.message.receive_v1` + 新版卡片回调 `card.action.trigger` | 仅企业自建应用；无需公网 IP、域名或内网穿透；后台两处分别配置 |
+| HTTP 回调 `/v1/feishu/callback` | 后台选择 webhook 的应用的备用卡片回调入口 | 此模式需公网可达或反代；验签 + 可选解密；老版回调仅支持 HTTP |
 
 ### 1.1 处理流程（每次都一样）
 
@@ -26,9 +26,21 @@
 
 ### 1.2 卡片回调（按钮）
 
-- 验签：`header.token`（v2）或顶层 `token`（v1）必须等于 `verificationToken`；
+- 新版 `card.action.trigger` 可走长连接；后台「事件订阅」选长连接并订阅
+  `im.message.receive_v1`，另在「回调配置」也选长连接并添加 `card.action.trigger`。
+  两处独立配置；仅企业自建应用可用，无需公网 IP、域名或内网穿透。
+- 老版 `card.action.trigger_v1` / message card return 不支持长连接，仍只能走 HTTP；
+  此传输限制与下述 `lsp_clarify_action` 业务字段兼容无关。HTTP 端点保留为
+  后台选择 webhook 的应用的备用入口，不意味着当前端点实现了老版回调协议。
+- SDK 1.77.0 的 `WSClient.start({ eventDispatcher })` 收到分片后拼接、JSON.parse，
+  得到原始 v2 `{ schema, header, event }`；`EventDispatcher.invoke` 将 header/event
+  展平再调用 handler。Edge 兼容此对象与 HTTP 原始体，读取 `action.value`、
+  `operator.open_id`、`context.open_chat_id`（兼容 `chat_id` / `open_chat_id`）。
+- SDK 等 handler 返回后才发 ACK；卡片回调同样有 3 秒红线，交互/控制操作
+  在后台处理并捕获错误，立即返回应答，不等待 agent 或卡片更新。
+- HTTP 备用端点验签：`header.token`（v2）或顶层 `token`（v1）必须等于 `verificationToken`；
   未配置 token → 端点恒 **503**（可见的禁用态，不裸奔）。
-- 解密：`{"encrypt": "..."}` → AES-256-CBC（`key = sha256(encrypt_key)`，
+- HTTP 解密：`{"encrypt": "..."}` → AES-256-CBC（`key = sha256(encrypt_key)`，
   `iv = 密文前 16 字节`，PKCS7），失败 → 403，引擎零状态变更。
 - 回调命名空间：
   - 停止按钮 → `value.lsp_control = "stop"`；
@@ -81,9 +93,9 @@ agent ──interaction.requested──▶ 引擎（PAUSED）──▶ 独立的
 
 | 项 | 约束 |
 |----|------|
-| 实例数 | **同一飞书 app 凭证只能一个实例持长连接**（长连接是集群模式、不广播；多实例会有一部分消息永远收不到） |
+| 实例数 | **同一飞书 app 凭证只能一个实例持长连接**（长连接是集群模式、不广播；多实例会有一部分消息永远收不到；平台上限每应用 50 条连接） |
 | 多 chat 扩容 | 要么单实例（当前），要么按 chat 分片 + 每片独立 app 凭证（未实现） |
-| 卡片回调 | 必须可从公网到达；只监听 `127.0.0.1` 时需要反代或隧道 |
+| 卡片回调 | 新版 `card.action.trigger` 在后台「回调配置」选长连接并订阅后无需公网 IP；HTTP 端点作为 webhook 备用，只有选此模式才需公网可达（监听 `127.0.0.1` 时需反代或隧道）；老版回调仅支持 HTTP |
 | 凭证 | `app_secret` / `encrypt_key` / `verification_token` 只经 env 注入，不入库、不落日志（`sanitizeMessage` 兜底） |
 | 状态 | 全内存：重启后卡片还在飞书，但会话绑定与在途回合丢失（帧已 fallback） |
 
