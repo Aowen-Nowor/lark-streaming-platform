@@ -32,6 +32,8 @@ class LspPlatformAdapter:  # pragma: no cover - 需要 Hermes 真机
     `gateway.*` 只在 Hermes 进程内存在（插件发现期不加载）。
     """
 
+    _active_bridge: Any | None = None
+
     def __init__(self, config: Any) -> None:
         from gateway.platforms.base import BasePlatformAdapter  # 延迟导入（Hermes 进程内）
 
@@ -47,12 +49,21 @@ class LspPlatformAdapter:  # pragma: no cover - 需要 Hermes 真机
         if not self._started:
             await self.bridge.start()
             self._started = True
+        LspPlatformAdapter._active_bridge = self.bridge
+        from .hooks import get_hooks
+
+        get_hooks().bind_loop(asyncio.get_running_loop())
         self._mark_connected()
         return True
 
     async def disconnect(self) -> None:
-        await self.bridge.stop()
-        self._mark_disconnected()
+        try:
+            await self.bridge.stop()
+        finally:
+            self._started = False
+            if LspPlatformAdapter._active_bridge is self.bridge:
+                LspPlatformAdapter._active_bridge = None
+            self._mark_disconnected()
 
     async def send(self, chat_id: str, content: str, reply_to: str | None = None, metadata: dict | None = None) -> Any:
         """Hermes → 平台：终值回复（流式细节由钩子承担）。"""
@@ -72,14 +83,18 @@ class LspPlatformAdapter:  # pragma: no cover - 需要 Hermes 真机
     # 平台 → Hermes ------------------------------------------------------
 
     async def _on_platform_inbound(self, msg: dict[str, Any]) -> None:
+        chat_id = str(msg.get("chat_id", ""))
+        if chat_id:
+            from .hooks import get_hooks
+
+            get_hooks().remember(str(msg.get("session_id") or ""), _split_chat(chat_id))
         if msg.get("type") == "interrupt":
             interrupt = getattr(self, "interrupt_session_activity", None)
             if callable(interrupt):
-                await interrupt(_split_chat(str(msg.get("chat_id", ""))))
+                await interrupt(_split_chat(chat_id))
             return
         from gateway.platforms.event import MessageEvent, MessageType
 
-        chat_id = str(msg.get("chat_id", ""))
         source = self.build_source(
             chat_id=f"{CHAT_PREFIX}{chat_id}",
             chat_name=chat_id,
@@ -102,9 +117,9 @@ def register_hooks(ctx) -> None:  # pragma: no cover - 需要 Hermes 真机
     红线：钩子回调必须快速返回（Hermes 对热路径钩子有 30s 超时），而且
     回调异常只记日志，不打断 agent。
     """
-    from .hooks import make_hooks
+    from .hooks import get_hooks
 
-    hooks = make_hooks()
+    hooks = get_hooks()
     for name in (
         "on_stream_delta",
         "on_stream_end",

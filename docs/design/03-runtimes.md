@@ -115,7 +115,7 @@ Hermes 的插件是**进程内 Python**（`register(ctx)`），无法用 TS 替�
   平台」，入站 `handle_message()`，出站 `send()`；
 - 细粒度事件（token 增量、工具、推理、审批、子代理、用量）走插件钩子
   （`on_stream_delta` / `post_tool_call` / `on_human_input_request` / …）；
-- 壳**不连飞书**：飞书凭证只在平台侧，Hermes 侧只连 `LSP_PLATFORM_URL`。
+- 壳**不连飞书**：飞书凭证只在平台侧，Hermes 壳监听 `LSP_PLATFORM_URL`，由平台连接。
 
 **两个必须在真机验证的点**（§6 V1/V2）：平台插件出站面是否够承载流式；
 Hermes 内置 Feishu 平台与本插件同名的注册冲突。

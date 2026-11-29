@@ -1,7 +1,7 @@
 """Hermes 薄壳 — 把 Hermes 这个 agent 接到本平台的 LSEP/2 事件流上。
 
-定位（docs/design/05-runtimes.md §Hermes）：壳**不连飞书**，只连本机平台
-（默认 ws://127.0.0.1:7811）。它在 Hermes 插件系统里注册一个 `kind: platform`
+定位（docs/design/05-runtimes.md §Hermes）：壳**不连飞书**，监听本机地址
+（默认 ws://127.0.0.1:7811）供平台连接。它在 Hermes 插件系统里注册一个 `kind: platform`
 的平台适配器，于是 Hermes 把壳当成「一个平台」：
 
 - 平台 → 壳 → Hermes：`self.handle_message(MessageEvent)` 投递用户输入；
@@ -22,7 +22,9 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import suppress
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("lsp.hermes_shell")
 
@@ -42,7 +44,7 @@ def _frame(event: str, chat_id: str, turn_id: str, payload: dict[str, Any]) -> d
 
 
 class ShellBridge:
-    """WS 客户端：收平台入站、发 LSEP/2 出站事件（自带重连）。"""
+    """WS 服务端：收平台入站、发 LSEP/2 出站事件，持续接受平台重连。"""
 
     def __init__(self, url: str, on_inbound) -> None:
         self.url = url
@@ -50,6 +52,7 @@ class ShellBridge:
         self._ws = None
         self._task: asyncio.Task | None = None
         self._closed = False
+        self._shutdown = asyncio.Event()
         self._turns: dict[str, str] = {}
         self._turn_n = 0
 
@@ -65,37 +68,55 @@ class ShellBridge:
         self._turns.pop(chat_id, None)
 
     async def start(self) -> None:
+        if self._task and not self._task.done():
+            return
+        self._closed = False
+        self._shutdown.clear()
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
         self._closed = True
         if self._task:
             self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
 
     async def _run(self) -> None:
-        import websockets  # 壳的依赖：websockets>=12
+        import websockets  # 壳的依赖：websockets>=12,<16
 
+        address = urlsplit(self.url)
         while not self._closed:
             try:
-                async with websockets.connect(self.url) as ws:
-                    self._ws = ws
-                    logger.info("shell connected to %s", self.url)
-                    async for raw in ws:
-                        try:
-                            msg = json.loads(raw)
-                        except ValueError:
-                            continue
-                        if msg.get("type") == "inbound":
-                            await self.on_inbound(msg)
-                        elif msg.get("type") == "interrupt":
-                            await self.on_inbound({**msg, "type": "interrupt"})
-                        elif msg.get("type") == "shutdown":
-                            return
+                async with websockets.serve(self._handle_connection, address.hostname, address.port or 80):
+                    logger.info("shell listening on %s", self.url)
+                    await self._shutdown.wait()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — 壳必须自愈，不拖垮 Hermes
-                logger.warning("shell link down (%s) — retry in 2s", exc)
+                logger.warning("shell listener failed (%s) — retry in 2s", exc)
                 await asyncio.sleep(2.0)
+
+    async def _handle_connection(self, ws) -> None:
+        if self._ws is not None:
+            await ws.close(code=1008, reason="platform already connected")
+            return
+        self._ws = ws
+        logger.info("platform connected to shell")
+        try:
+            async for raw in ws:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if msg.get("type") in ("inbound", "interrupt"):
+                    await self.on_inbound(msg)
+                elif msg.get("type") == "shutdown":
+                    return
+        except Exception as exc:  # noqa: BLE001 — 单次断线不影响监听
+            logger.warning("shell link down (%s)", exc)
+        finally:
+            self._ws = None
 
     async def emit(self, event: dict[str, Any]) -> None:
         if self._ws is None:
@@ -150,6 +171,14 @@ class ShellBridge:
         await self.emit(_frame("deliver", chat_id, "", payload))
 
 
+def _check_deps() -> bool:
+    try:
+        import websockets
+    except ImportError:
+        return False
+    return True
+
+
 def register(ctx) -> None:  # pragma: no cover - 需要 Hermes 真机
     """Hermes 插件入口（plugin.yaml: kind: platform）。
 
@@ -164,6 +193,7 @@ def register(ctx) -> None:  # pragma: no cover - 需要 Hermes 真机
         name=PLATFORM_NAME,
         label="Lark Streaming Platform",
         adapter_factory=LspPlatformAdapter,
+        check_fn=_check_deps,
         max_message_length=4000,
         platform_hint=(
             "You are chatting through a Lark streaming-card platform. "

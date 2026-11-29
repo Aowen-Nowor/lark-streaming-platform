@@ -13,7 +13,8 @@
     "dev": "tsx src/cli.ts"
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.0.0"
+    "@larksuiteoapi/node-sdk": "^1.0.0",
+    "https-proxy-agent": "^5.0.1"
   },
   "devDependencies": {
     "@types/node": "^22.7.0",

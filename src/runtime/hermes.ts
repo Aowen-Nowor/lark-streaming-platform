@@ -12,7 +12,7 @@
  *   {"type":"event","event":{...OutboundEnvelope}}
  */
 
-import type { Capabilities, InboundEnvelope, OutboundEnvelope } from "../protocol/types.js";
+import { OutboundEvent, type Capabilities, type InboundEnvelope, type OutboundEnvelope } from "../protocol/types.js";
 import { parseOutbound } from "../protocol/validate.js";
 import { BaseRuntime, type RuntimeContext } from "./types.js";
 
@@ -33,6 +33,22 @@ function socketCtor(): SocketCtor {
 }
 
 const OPEN = 1;
+
+/** 仅内容首帧可补开回合；usage / compaction / artifact 等收尾帧不可开卡。 */
+const TURN_OPENING_EVENTS: ReadonlySet<OutboundEnvelope["event"]> = new Set([
+  OutboundEvent.ANSWER_DELTA,
+  OutboundEvent.ANSWER_SNAPSHOT,
+  OutboundEvent.ANSWER_FINAL,
+  OutboundEvent.REASONING_DELTA,
+  OutboundEvent.THINKING_DELTA,
+  OutboundEvent.TOOL_START,
+  OutboundEvent.TOOL_UPDATED,
+  OutboundEvent.INTERIM,
+  OutboundEvent.NOTICE,
+  OutboundEvent.FILE_CHANGED,
+  OutboundEvent.PLAN_UPDATED,
+  OutboundEvent.SUBAGENT_STARTED,
+]);
 
 const CAPS: Capabilities = {
   answerStream: "token",
@@ -64,6 +80,7 @@ export class HermesRuntime extends BaseRuntime {
   private connecting: Promise<void> | null = null;
   private reconnects = 0;
   private closed = false;
+  private readonly openedTurnByChat = new Map<string, string>();
 
   constructor(
     ctx: RuntimeContext,
@@ -160,6 +177,25 @@ export class HermesRuntime extends BaseRuntime {
     }
     this.socket?.close();
     this.socket = null;
+    this.openedTurnByChat.clear();
+  }
+
+  private frame(
+    input: Pick<OutboundEnvelope, "chat_id" | "thread_id">,
+    event: OutboundEnvelope["event"],
+    turnId: string,
+    payload: Record<string, unknown>,
+  ): OutboundEnvelope {
+    return {
+      v: 2,
+      event,
+      frame_id: `hermes_${Math.random().toString(36).slice(2, 12)}`,
+      chat_id: input.chat_id,
+      turn_id: turnId,
+      thread_id: input.thread_id,
+      ts: this.ctx.now(),
+      payload,
+    };
   }
 
   private async onMessage(raw: string): Promise<void> {
@@ -176,7 +212,16 @@ export class HermesRuntime extends BaseRuntime {
         this.ctx.log.warn(`[hermes] invalid outbound frame: ${parsed.detail}`);
         return;
       }
-      await this.ctx.emit(parsed.value as OutboundEnvelope);
+      const ev = parsed.value as OutboundEnvelope;
+      if (
+        ev.turn_id &&
+        this.openedTurnByChat.get(ev.chat_id) !== ev.turn_id &&
+        TURN_OPENING_EVENTS.has(ev.event)
+      ) {
+        await this.ctx.emit(this.frame(ev, OutboundEvent.TURN_START, ev.turn_id, {}));
+        this.openedTurnByChat.set(ev.chat_id, ev.turn_id);
+      }
+      await this.ctx.emit(ev);
       return;
     }
     if (msg.type === "log" && typeof msg.message === "string") {

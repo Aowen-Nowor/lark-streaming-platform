@@ -15,6 +15,7 @@ import { createDecipheriv, createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import * as Lark from "@larksuiteoapi/node-sdk";
+import HttpsProxyAgent from "https-proxy-agent";
 
 import { InboundIntent, type InboundEnvelope } from "../protocol/types.js";
 
@@ -118,9 +119,11 @@ export class FeishuEdge {
         await this.onCardAction(data as Record<string, unknown>);
       },
     });
+    const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
     const ws = new Lark.WSClient({
       appId: this.opts.appId,
       appSecret: this.opts.appSecret,
+      ...(proxy ? { agent: new (HttpsProxyAgent as unknown as typeof HttpsProxyAgent.HttpsProxyAgent)(proxy) } : {}),
       ...(this.opts.loggerLevel !== undefined ? { loggerLevel: this.opts.loggerLevel } : {}),
     });
     void ws.start({ eventDispatcher: dispatcher });
