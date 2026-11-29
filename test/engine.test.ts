@@ -120,6 +120,42 @@ describe("交互（澄清 / 审批）", () => {
     await engine.close();
   });
 
+  it("续流失败回滚 PAUSED：交互卡不得谎报已确认，且仍可重试", async () => {
+    const { engine, transport, clock } = make();
+    await engine.submit(frame("turn.start"));
+    await engine.submit(frame("answer.delta", { delta: "前段" }));
+    await engine.submit(
+      frame("interaction.requested", {
+        interaction: { id: "r2", kind: "clarify", question: "选哪个？", options: [{ id: "0", label: "甲" }] },
+      }),
+    );
+    const box = (engine as unknown as { chats: Map<string, { turn: { phase: TurnPhase } }> }).chats.get("oc_test")!;
+
+    transport.failOn("cardkitStreamElement", new FeishuError("boom", CODE.CARD_SIZE));
+    const failed = await engine.submit(frame("interaction.resolved", { request_id: "r2", choice: "option:0" }));
+    expect(failed.verdict).toBe("fallback");
+    expect(failed.detail?.startsWith("resume_failed")).toBe(true);
+    // 回滚：仍 PAUSED、交互仍可解析（不是死路）
+    expect(box.turn.phase).toBe(TurnPhase.PAUSED);
+    expect(engine.resolveInteraction("r2")).not.toBeNull();
+    // 交互卡没有被写成已确认
+    const settled = transport
+      .callsOf("cardkitUpdate")
+      .map((c) => JSON.stringify((c as { card: unknown }).card))
+      .some((json) => json.includes("Confirmed"));
+    expect(settled).toBe(false);
+
+    // 冷却期满 + 故障解除 → 重试成功并收口
+    transport.clearFailures();
+    clock.t += 31;
+    const retry = await engine.submit(frame("interaction.resolved", { request_id: "r2", choice: "option:0" }));
+    expect(retry.verdict).toBe("consumed");
+    expect(box.turn.phase).toBe(TurnPhase.STREAMING);
+    const last = transport.callsOf("cardkitUpdate").at(-1) as { card: unknown };
+    expect(JSON.stringify(last.card)).toContain("Confirmed");
+    await engine.close();
+  });
+
   it("口令类永不落卡（fallback）", async () => {
     const { engine } = make();
     await engine.submit(frame("turn.start"));

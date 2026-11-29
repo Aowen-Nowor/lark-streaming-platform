@@ -728,17 +728,10 @@ export class StreamingEngine {
     const requestId = typeof ev.payload.request_id === "string" ? ev.payload.request_id : "";
     const choice = typeof ev.payload.choice === "string" ? ev.payload.choice : "";
     const state: InteractionState = choice === "deny" ? "denied" : "confirmed";
+    const interaction = turn.interaction ?? null;
+    const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
     turn.phase = TurnPhase.STREAMING;
     this.removePauseRow(turn);
-
-    try {
-      const card = renderInteractionSettled(turn.interaction ?? null, state, this.theme, typeof ev.payload.text === "string" ? ev.payload.text : "");
-      await this.transport.cardkitUpdate(turn.interactionMessageId || turn.cardId, card, ++turn.seq);
-    } catch {
-      // 装饰性：卡美化失败不触发重发
-    }
-    this.interactions.delete(requestId);
-    turn.interaction = undefined;
 
     try {
       if (turn.render.answer.trim()) await this.streamNow(turn, "resume:answer");
@@ -746,12 +739,27 @@ export class StreamingEngine {
       await this.flushPanel(turn);
     } catch (err) {
       this.degrade(box, "interaction:resume", err);
-      // 回滚暂停：瞬时失败不得把可交互卡打成死路
+      // 回滚暂停：瞬时失败不得把可交互卡打成死路（interaction 保留 → 可重试）
       turn.phase = TurnPhase.PAUSED;
       turn.pausedAt = this.clock();
       this.addPauseRow(turn);
       return fallbackAck(ev.frame_id, `resume_failed:${this.codeOf(err)}`);
     }
+
+    // 续流已成功才收口交互卡：先前的顺序会在续流失败时把卡谎报成
+    // Confirmed，且清掉 turn.interaction 让澄清无从重试。收口仍是装饰性的。
+    try {
+      const card = renderInteractionSettled(interaction, state, this.theme, text);
+      await this.transport.cardkitUpdate(
+        turn.interactionMessageId || turn.cardId,
+        card,
+        ++turn.seq,
+      );
+    } catch {
+      // 装饰性：卡美化失败不触发重发
+    }
+    this.interactions.delete(requestId);
+    turn.interaction = undefined;
     return consumedAck(ev.frame_id);
   }
 
