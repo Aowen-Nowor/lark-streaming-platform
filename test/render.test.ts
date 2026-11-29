@@ -5,6 +5,7 @@ import {
   DEFAULT_THEME,
   FOOTER_ELEMENT_ID,
   buildPanelRow,
+  buildPanelElement,
   PANEL_ELEMENT_ID,
   STOP_BUTTON_ID,
   cardShell,
@@ -62,6 +63,87 @@ describe("卡片三产物", () => {
     expect(elements[3]).toMatchObject({ tag: "markdown", element_id: FOOTER_ELEMENT_ID });
     expect(elements[3]?.content).toContain("claude");
     expect(JSON.stringify(card)).not.toContain('"tag":"note"');
+  });
+});
+
+describe("折叠面板行样式", () => {
+  it.each([
+    { pending: true, durationMs: undefined, status: "running" },
+    { pending: false, durationMs: 1200, status: "1.2s" },
+  ])("工具标题加粗并保留状态 $status，第二行详情使用行内代码", ({ pending, durationMs, status }) => {
+    const row = buildPanelRow({ kind: "tool", toolName: "terminal", toolDetail: "docker ps --format '{{.Names}}'", pending, durationMs }, DEFAULT_THEME);
+    expect(row.icon).toMatchObject({ tag: "standard_icon", token: "terminal_outlined" });
+    expect(row.text).toEqual({ tag: "lark_md", content: `**terminal** · ${status}\n\`docker ps --format '{{.Names}}'\`` });
+  });
+
+  it("详情内反引号和换行不能破坏行内代码，超长详情含省略号且不超过 200 字", () => {
+    const row = buildPanelRow({ kind: "tool", toolName: "terminal", toolDetail: "echo `pwd`\n" + "x".repeat(210) }, DEFAULT_THEME);
+    const content = (row.text as { content: string }).content;
+    const detail = content.split("\n")[1]!;
+    expect(detail).toBe("`echo 'pwd' " + "x".repeat(188) + "…`");
+    expect(detail.slice(1, -1)).toHaveLength(200);
+    expect(content.match(/`/g)).toHaveLength(2);
+  });
+
+  it("空详情不生成空代码，恰好 200 字时不截断", () => {
+    expect(buildPanelRow({ kind: "tool", toolName: "terminal", pending: true }, DEFAULT_THEME).text)
+      .toEqual({ tag: "lark_md", content: "**terminal** · running" });
+    expect((buildPanelRow({ kind: "tool", toolDetail: "x".repeat(200) }, DEFAULT_THEME).text as { content: string }).content)
+      .toContain(`\n\`${"x".repeat(200)}\``);
+  });
+
+  it("轮次标题使用双语模板，保留图标、耗时、多行普通正文与 600 字预算", () => {
+    const summary = "检查目录\n执行命令\n" + "字".repeat(600);
+    const row = buildPanelRow({ kind: "thinking", roundIndex: 1, roundElapsedMs: 2300, text: summary }, DEFAULT_THEME);
+    const en = `**Round 1** · 2.3s\n${summary.slice(0, 600)}`;
+    const zh = `**第 1 轮** · 2.3s\n${summary.slice(0, 600)}`;
+    expect(row.icon).toMatchObject({ tag: "standard_icon", size: "16px 16px" });
+    expect(row.text).toEqual({ tag: "lark_md", content: en, i18n_content: { en_us: en, zh_cn: zh } });
+    expect(JSON.stringify(row)).not.toContain("`");
+  });
+
+  it("轮次文案可由主题覆盖，缺少轮次和耗时时不伪造标题", () => {
+    const theme = { ...DEFAULT_THEME, text: { ...DEFAULT_THEME.text, round_n: ["Step {}", "步骤 {}"] as [string, string] } };
+    expect(buildPanelRow({ kind: "thinking", roundIndex: 2, text: "小结" }, theme).text).toMatchObject({
+      content: "**Step 2**\n小结", i18n_content: { zh_cn: "**步骤 2**\n小结" },
+    });
+    expect(buildPanelRow({ kind: "thinking", text: "小结" }, theme).text).toMatchObject({ content: "小结" });
+  });
+
+  it("代码详情在截断和加定界符前剥除 at，完整卡片载荷无 at", () => {
+    const toolDetail = "x".repeat(190) + '<at user_id="ou_x">`所有人`</at><AT id=all/>保留`详情`';
+    const card = renderFullCard({ answer: "回答", panelTitle: "agent loop", panelRows: [
+      { kind: "tool", toolName: "terminal", toolDetail },
+      { kind: "thinking", roundIndex: 1, text: '<at id=all></at>小结' },
+    ] }, DEFAULT_THEME);
+    expect(JSON.stringify(card)).not.toMatch(/<at\b/i);
+    const panel = (card.body as { elements: Record<string, unknown>[] }).elements[0]!;
+    const rows = panel.elements as { text: { content: string } }[];
+    expect(rows[0]!.text.content).toContain(`\n\`${"x".repeat(190)}保留'详情'\``);
+  });
+
+  it("面板保持原 header 与间距，不生成未确认支持的 divider", () => {
+    expect(buildPanelElement([], DEFAULT_THEME, "标题")).toBeNull();
+    const panel = buildPanelElement([{ kind: "tool", toolName: "terminal" }, { kind: "thinking", roundIndex: 1, text: "小结" }], DEFAULT_THEME, "标题")!;
+    expect(panel).toMatchObject({
+      tag: "collapsible_panel", expanded: true, vertical_spacing: "8px",
+      header: {
+        title: { tag: "markdown", content: "标题" }, vertical_align: "center",
+        icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
+        icon_position: "right", icon_expanded_angle: -180,
+      },
+    });
+    expect((panel.elements as { tag: string }[]).map((e) => e.tag)).toEqual(["div", "div"]);
+  });
+
+  it("大量面板行受元素上限保护，同时保留 answer 与页脚", () => {
+    const card = renderSealedCard({ answer: "终值", panelTitle: "agent loop", panelRows: Array.from({ length: 250 }, () => ({ kind: "tool", toolName: "terminal" })), footer: { model: "test" } }, DEFAULT_THEME);
+    const elements = (card.body as { elements: Record<string, unknown>[] }).elements;
+    const rows = elements[0]!.elements as Record<string, unknown>[];
+    expect(elements.length + rows.length).toBeLessThanOrEqual(200);
+    expect(rows.at(-1)).toMatchObject({ text: { content: "…(+55)" } });
+    expect(elements.find((e) => e.element_id === ANSWER_ELEMENT_ID)?.content).toBe("终值");
+    expect(elements.find((e) => e.element_id === FOOTER_ELEMENT_ID)?.content).toContain("test");
   });
 });
 

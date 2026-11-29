@@ -7,7 +7,7 @@
  */
 
 import { sanitizeMarkdown } from "./md.js";
-import { LOCALES, iconFor, i18nText, titleFor, type Theme } from "./theme.js";
+import { LOCALES, iconFor, i18nText, t, titleFor, type Theme } from "./theme.js";
 import type { FooterStats, PanelRow } from "./state.js";
 
 export const ANSWER_ELEMENT_ID = "answer_content";
@@ -56,8 +56,10 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
     const icon = iconFor(theme, row.toolName ?? "");
     const title = titleFor(theme, row.toolName ?? "");
     const status = rowStatus(row, theme);
-    const detail = escapeInline(row.toolDetail ?? "").slice(0, 200);
-    const content = `**${escapeInline(title)}**${status ? ` · ${status}` : ""}${detail ? `\n${detail}` : ""}`;
+    // 先卫生化，再替换内嵌反引号、合并换行；代码定界符不占详情的 200 字预算。
+    const rawDetail = escapeInline(row.toolDetail ?? "").replace(/`/g, "'").replace(/\n/g, " ");
+    const detail = rawDetail.length > 200 ? `${rawDetail.slice(0, 199)}…` : rawDetail;
+    const content = `**${escapeInline(title)}**${status ? ` · ${status}` : ""}${detail ? `\n\`${detail}\`` : ""}`;
     return {
       tag: "div",
       icon: { tag: "standard_icon", token: icon.token, size: "16px 16px", ...(icon.color ? { color: icon.color } : {}) },
@@ -65,11 +67,16 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
     };
   }
   if (row.kind === "thinking") {
-    const head = row.roundIndex ? `**${textEn(theme, "agent_process")} ${row.roundIndex}**` : "";
+    const titles = row.roundIndex ? t(theme, "round_n", String(row.roundIndex)) : ["", ""];
     const elapsed = row.roundElapsedMs ? ` · ${formatDuration(row.roundElapsedMs)}` : "";
+    const summary = escapeInline(row.text ?? "").slice(0, 600);
+    const content = (title: string) => `${title ? `**${escapeInline(title)}**` : ""}${elapsed}\n${summary}`.trim();
+    const en = content(titles[0]!);
+    const zh = content(titles[1]!);
     return {
       tag: "div",
-      text: { tag: "lark_md", content: `${head}${elapsed}\n${escapeInline(row.text ?? "").slice(0, 600)}`.trim() },
+      icon: { tag: "standard_icon", token: "robot-add_outlined", size: "16px 16px", color: "grey" },
+      text: { tag: "lark_md", content: en, i18n_content: { en_us: en, zh_cn: zh } },
     };
   }
   if (row.kind === "file") {
@@ -116,7 +123,8 @@ export function buildPanelElement(rows: PanelRow[], theme: Theme, title: string)
     },
     border: { color: "grey", corner_radius: "5px" },
     vertical_spacing: "8px",
-    elements: rows.map((r) => buildPanelRow(r, theme)),
+    // 给面板容器、answer、停止按钮及页脚预留顶层元素预算。
+    elements: enforceElementLimit(rows.map((r) => buildPanelRow(r, theme)), FEISHU_ELEMENT_LIMIT - 4),
   };
 }
 

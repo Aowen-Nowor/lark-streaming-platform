@@ -22,6 +22,7 @@ export const LOCALES = ["en_us", "zh_cn"] as const;
 
 const DEFAULT_TEXT: Record<string, [string, string]> = {
   agent_process: ["agent loop", "agent loop"],
+  round_n: ["Round {}", "第 {} 轮"],
   clarify_wait: ["Waiting for your answer…", "等待你的回答…"],
   clarify_select_placeholder: ["Pick an option", "选择一个选项"],
   clarify_input_placeholder: ["Or type your own answer", "或直接输入你的回答"],
