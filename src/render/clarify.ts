@@ -83,7 +83,7 @@ export function renderInteractionPending(interaction: Interaction, theme: Theme)
       element_id: "interaction_select",
       placeholder: { tag: "plain_text", content: textEn(theme, "clarify_select_placeholder") },
       options: interaction.options.map((o, i) => ({
-        text: { tag: "plain_text", content: `${String.fromCharCode(65 + i)}. ${o.label}` },
+        text: { tag: "plain_text", content: `${String.fromCharCode(65 + i)}. ${sanitizeMarkdown(o.label)}` },
         value: String(i),
       })),
       behaviors: [{ type: "callback", value: interactionCallbackValue("select", interaction.id) }],
@@ -93,7 +93,7 @@ export function renderInteractionPending(interaction: Interaction, theme: Theme)
     // 选项卡片：逐选项按钮（比下拉更少一次点击，且回调值稳定）
     for (const [i, option] of interaction.options.entries()) {
       elements.push(
-        labelButton(option.label, interactionCallbackValue(`option:${i}`, interaction.id), { id: `btn_opt_${i}` }),
+        labelButton(sanitizeMarkdown(option.label), interactionCallbackValue(`option:${i}`, interaction.id), { id: `btn_opt_${i}` }),
       );
     }
   }

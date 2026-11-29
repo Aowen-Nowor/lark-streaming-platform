@@ -184,7 +184,7 @@ export function cardShell(
     // locales 必须是数组：飞书按它决定 i18n_content 的落地语言
     locales: opts.locales ? [...opts.locales] : [...LOCALES],
   };
-  if (opts.summary) config.summary = { content: opts.summary.slice(0, 120) };
+  if (opts.summary) config.summary = { content: sanitizeMarkdown(opts.summary).slice(0, 120) };
   return {
     schema: "2.0",
     config,
