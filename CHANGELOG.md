@@ -9,6 +9,131 @@
 
 ## [Unreleased]
 
+- 验证工具（版本维持 0.0.1）—— 补齐「离线全量」与「真飞书冒烟」两条入口：
+  - `npm run verify`（`scripts/verify.sh`）：node ≥22 检查 → 依赖 → `tsc --noEmit`
+    → `vitest run`，一处跑完全部离线门禁，失败即非零退出
+  - `npm run smoke`（`scripts/smoke-feishu.ts`）：真飞书 L3 冒烟，逐项 PASS/FAIL +
+    退出码。覆盖 `cardkit_create` → `send_card_to_chat` → 打字机三帧（间隔下限
+    450ms 守卡级频控）→ 全量更新（面板）→ 关流式定稿（页脚 + 用量）→ 原生文本
+    兜底；可选 `FEISHU_ANCHOR_MESSAGE_ID` 加验 reply 锚定。必须 `FEISHU_E2E_REAL=1`
+    显式确认（脚本会往真实群发卡片），凭证只从 env 读，不落盘
+  - `tsconfig` 纳入 `scripts/`，冒烟脚本与实现同受类型检查；README 增「真飞书验收」
+    一节，写明离线单测（假传输验语义）与真环境冒烟（验端点怪癖）不可互相替代
+
+- **重构落地（R1：TypeScript 核心 + 飞书双向 + runtime 能力声明），版本维持 0.0.1**：
+  旧 Python 实现整体迁到 `legacy/python/`（冻结 oracle，不参与构建）；核心改写为
+  TypeScript，并补齐「入站」这一半。ADR：**D11**（语言 = TS 核心 + Python 薄壳）、
+  **D12**（平台拥有飞书双向）、**D13**（runtime = 7 动词 + 能力声明）、**D14**（卡片
+  走 raw REST）、**D15**（Hermes 壳走平台插件 + 钩子）。
+  - **协议 LSEP/2**（`src/protocol/`）：出站事件沿用 v1 子集并新增 `reasoning.*` /
+    `tool.updated` / `file.changed` / `plan.updated` / `subagent.*` / `usage` /
+    `compaction` / `artifact` / `turn.ended`；新增入站 intent（`user.message` /
+    `user.command` / `user.steer` / `user.interrupt` / `interaction.response`）；
+    `clarify.*` 推广为 `interaction.*`（`clarify | approval | secret`，**secret 不落卡**）。
+    v1 帧继续被接受（校验时升格为 v2）
+  - **传输层**（`src/transport/`）：错误码表与判定谓词逐条迁移（300317 / 200850 /
+    200860 / 200937 / 99991400 / 99992354 / 230099+子码 / 300313-300315 / Q10 锚点
+    确定性失效）；seq 自愈（300317 → seq+1，200850 → 重开 + 刷新会话基线，上限 3）；
+    退避分道（瞬态 0.1/0.3/0.6，限频 1/3/6）；27000 字节预检；日志脱敏
+  - **渲染层**（`src/render/`）：`RenderState` + `Theme` → CardKit JSON 纯函数；面板行
+    结构化（tool / thinking / interim / notice / file / plan / subagent）；三产物（初始 /
+    流式 / 定稿）；裁剪三档（interim → thinking 历史轮 → answer 尾部）；markdown
+    卫生化（默认剥 `<at>`、表格超限降级、围栏感知切分）；交互卡五态（pending /
+    confirmed / denied / expired / unauthorized）；停止按钮；元素上限折叠
+  - **编排层**（`src/engine/`）：显式回合状态机（CREATING → STREAMING ⇄ PAUSED →
+    SEALING → SEALED）、per-chat 串行链（替代旧单消费者协程）、守卫表（含跨回合迟到帧
+    fallback）、chat 级降级与冷却、看门狗 / 续期 / 合并 / TTL / GC、health 观测面
+  - **接入层**（`src/runtime/`）：`AgentRuntime` 接口 7 动词 + `Capabilities`；
+    Codex（`app-server` JSON-RPC：delta / item / `turn/steer` / `turn/interrupt`，
+    审批类 server request 未映射前一律 fail-closed 拒绝）；dsh（`--profile sdk`：
+    `session.event` → 整条消息，声明 `answerStream="message"`、无 interrupt/steer）；
+    Hermes（WS 连 Python 壳）
+  - **入站与路由**（`src/feishu/`、`src/session/`）：飞书官方 SDK 长连接收事件 +
+    独立 HTTP 端点收卡片回调（验签 / AES 解密 / 未配 token 恒 503）；去重（10min /
+    4096）、群聊 @ 门控、3 秒内返回；`/agent` `/new` `/stop` 平台命令，
+    能力不足时 steer/interrupt 降级而不是报错
+  - **Hermes 薄壳**（`python/hermes-plugin/`）：`kind: platform` 插件 + 钩子
+    （`on_stream_delta` / `post_tool_call` / `on_human_input_request` /
+    `subagent_*` / `post_api_request`），壳不连飞书
+  - **测试与 CI**：`test/`（协议 / 传输 / 渲染 / 引擎，vitest）替换旧 pytest 套件；
+    新增 `.github/workflows/ci.yml`（`npm run typecheck` + `npm test`，legacy Python
+    作为 `continue-on-error` 的对照作业）。**这批代码未在本机执行过**（iOS 环境无
+    Node），需 CI 或本地首跑确认
+  - **文档同步**：`docs/design/` 重写为 00-overview / 01-protocol / 02-engine /
+    03-runtimes / 04-session / 05-card-schema / 06-knowledge-freeze；删除已过时的
+    `ADAPTER_SDK.md`、`dual-run-report.md`、`05-adapters.md`、`06-refactor.md`；
+    README / CONTRIBUTING / .gitignore 随实现更新
+- **重构设计 R0 冻结稿（ADR D11/D12/D13，版本维持 0.0.1）** — 新增
+  [`docs/design/06-refactor.md`](docs/design/06-refactor.md)：把「任何 agent 接入」
+  从出站增强升级为**飞书双向平台**，并按用户裁决换语言（D11：TS 核心 + Python
+  接入壳）。本批只交付设计与裁决记录，不动代码、不改版本号：
+  - **D11 语言**（取代 D2「语言保持 Python」）：核心（Feishu Edge / 会话路由 /
+    回合编排 / 渲染 / 传输 / 协议）改 TypeScript；Hermes 侧保留 Python 薄壳
+    （Hermes 插件是进程内 Python，无法替代）；codex / claude / openclaw / dsh
+    四个 runtime 全在 TS。理由：飞书官方 Node SDK 提供长连接 `WSClient`、
+    `EventDispatcher`（token 校验 + AES 解密）、`CardActionHandler`、
+    `Channel`（流式回复 + 卡片交互），而当前 Python 版是手写 httpx REST，未用
+    官方长连接；四个接入方里三个在 Node 生态
+  - **D12 范围**（取代 D4「只做出站」）：入站（用户消息/附件/回复引用/群聊 @/
+    卡片回调/命令/中断 steering）由平台 Feishu Edge 承接并归一化，agent 侧只看
+    平台定义的输入；出站语义（LSEP/1 子集、CardKit 怪癖、卡 Schema、竞态守卫）
+    全部原样有效。入站硬约束入册：飞书长连接 3 秒内必须应答、集群模式不广播
+    （同 app 凭证单实例持有长连接）、按 message_id/event_id 去重（TTL 600s）
+  - **D13 接入抽象**：runtimes 双向 7 动词（openSession/send/steer/interrupt/
+    respondInteraction/close/events）+ **能力声明**（`answerStream:
+    token|message|final`、reasoning、toolEvents、plan、subagents、interaction、
+    interrupt、steer、usage、compaction、attachments、resume）——核心按能力降级，
+    不假设 agent 语义
+  - **事件模型 LSEP/2 草案**：新增入站 intent 五类（user.message / command /
+    steer / interrupt / interaction.response）、交互请求统一为
+    `clarification|approval|secret` 三类（`secret` 不落卡：口令永不进卡片）、
+    出站新增 `reasoning.*` / `tool.updated` / `file.changed` / `plan.updated` /
+    `subagent.*` / `usage` / `compaction` / `artifact` / `turn.ended`
+    （终止语义正规化）；LSEP/1 为 v2 的出站子集，v1 帧继续被接受
+  - **调研结论（五 agent 能力矩阵，含来源与未验证标注）**：Hermes（平台插件 +
+    钩子：token 流/工具/审批/子代理/用量/压缩；平台插件出站面能否承载流式待验）、
+    Codex（`app-server` JSON-RPC：delta、审批与 `tool/requestUserInput`、
+    `turn/steer|interrupt`、usage）、Claude Agent SDK（`text_delta` 需
+    `includePartialMessages`、`tool_use` 流、`parent_tool_use_id` 归因）、
+    OpenClaw（Gateway WS RPC 外部应用路径；事件族待查）、**dsh = DeepSeek
+    Harness**（`deepseek-ai/deepseek-harness`，Developer Preview；
+    `--profile sdk` JSON-RPC 为机器可读主路径，但**无 token 增量、无
+    cancel/steer**——`session.event` 是已提交事件，`assistant/message` 是每次
+    provider 调用的完成锚点；token 级只在 in-process `agent/assistant-stream`；
+    `--profile acp` 有 `session/cancel`；审批/提问需 `initialize` 显式开启且
+    fail-closed）
+  - **迁移路径 R0→R4 与跨语言门禁**：Python 0.0.1 冻结为 oracle，渲染 golden
+    快照与 12 场景双跑语料作为语言无关验收基线；R1 协议/传输/渲染 → R2
+    engine + Feishu 入站 + codex/claude → R3 openclaw/dsh → R4 Hermes 薄壳与
+    灰度可回退
+  - 待验证清单 V1–V7 入册（Hermes 插件流式面与内置 Feishu 冲突、OpenClaw 事件族、
+    Claude 权限回调细节、dsh 帧粒度、飞书长连接重连补偿、停止按钮时延与幂等）
+- clarify 回程收口（01-protocol §3.2 / 02-engine §1.1 / 03-card-schema §5，版本维持 0.0.1）：
+  上一批 feishu-callback 绑定只闭合了「按钮 → clarify.answer → 续流」半程，表单卡本身仍是
+  死物——应答后永远停在 pending 态（下拉/输入/按钮全在，用户点了没反应）、选项序号从未归一
+  为原值（01 §3.2 承诺的口径落空）、过期回调只能 200 ignored 而卡看起来仍可用。本批补齐回程：
+  - **值归一**：`engine._clarify_answer_text` 按引擎持有的 form 原值把 select_static 的选项
+    序号（wire 契约：value = 序号字符串，renderer/clarify.py 同源）映射回选项原文，input
+    走 `action.input_value` 原文；未知/残缺载荷 → 空串（跳过卡收口，不造空洞摘要）
+  - **已答硬锁**：`clarify.answer` 消费成功 → 表单卡写 `render_clarify_confirmed`（零可交互
+    控件 = 重复点击天然无副作用）；卡句柄 `_ClarifyCardRef`（card_id / message_id / seq）随
+    clarify.request 入册、应答即焚——只服务卡收口，路由仍以状态为唯一事实源（不建反向索引）
+  - **过期收口**：回调未命中活动澄清（过期/已答/重启）→ `engine.expire_clarify` 一次性写
+    `render_clarify_expired`，端点仍 200 ignored（不触发飞书重试风暴）；句柄随 SEALED 冷却
+    GC、chat 收口、同回合再次澄清三处一并回收
+  - **可靠性修复（resume 失败回滚）**：`clarify.answer` 续流第一步（答案补发/面板补 flush）
+    失败时此前把 phase 留在 STREAMING——clarify_id 尚在但 `resolve_clarify` 不再命中 = 澄清
+    彻底变死路，只能等看门狗 300s 真落定。现在回滚 PAUSED（暂停行/表单/clarify_id 保留），
+    回执 `fallback(resume_failed:<code>)`，回调退避重投或用户再点一次即可重试
+  - 两次写卡均为装饰性（失败仅告警，绝不上抛——上抛触发接入方原生重发，答案重复投递比表单卡
+    停在旧态严重得多；前代 finalize.py 铁律同构）
+  - 测试：新增 4 项——L2 三项（已答硬锁含序号归一 / 续流失败回滚可重试 / 过期一次性收口）
+    + 回调端点「未命中」分支桩测试；涉及 `tests/harness/test_l2_clarify.py`、
+    `tests/protocol/test_feishu_callback.py`。**本批改动未在本机执行 pytest**（无运行环境），
+    需本地/CI 全量复跑确认
+  - 设计文档同批回填：01-protocol §3.2（未命中→过期态）/ §4.4（values 与归一口径）、
+    02-engine §1.1（PAUSED 行：confirmed / expired / 回滚）、03-card-schema §5（三态 →
+    五态 + 引擎收口时点与装饰性纪律）、04-knowledge-freeze §4（澄清验收基线补两项）
 - feishu-callback 绑定（01-protocol §3.2，第四类入站面——卡片交互回程闭环）：澄清按钮回调此前零承接面（renderer 渲染了 `lsp_clarify_action` 回调值但全仓库无 card.action 处理，生产上按钮点击必然打到 app 回调地址无人接 = 澄清交互死路）。新增 `POST /v1/feishu/callback`：独立鉴权域（verification_token/encrypt_key，AES-256-CBC 解密；Bearer 中间件显式豁免回调路径——飞书回调无法携带 Bearer，否则非 loopback 部署强制配 token 时回调恒 401 等于不存在）；`card.action.trigger` 按 `lsp_clarify_action` 路由 → `engine.resolve_clarify`（仅 PAUSED 态命中，状态唯一事实源不建反向索引）→ LSEP `clarify.answer` 走 `engine.submit` 同一条入口（同队列同背压同幂等，不开旁路）；verdict 分道 consumed→200 / queue_full→503（飞书回调退避重试接管该方向传输级重试）/ 其余→200；未命中（过期/已答/重启）→ 200 ignored（前代 expired 语义，不触发重试风暴）；fail-closed：未配置 token → 端点恒 503，密文无 key/解密失败/token 错配 → 403 引擎零状态变更；事件订阅 URL 误指场景（im.message.receive_v1 等）→ 200 无害忽略。配置面 FEISHU_VERIFICATION_TOKEN / FEISHU_ENCRYPT_KEY env 或 lsp.yaml feishu 段（repr=False 密钥纪律）；cryptography 进 gateway extra。select/input 回调载荷槽位（action.option / action.input_value）标注 L3 R7 实测校准。17 项回归全绿（总 482 passed + 12 skipped），版本维持 0.0.1
 - audit-2026-12（13 个 open issue 逐项核实为真 → 架构级修复，全批 465 passed 零回归，版本维持 0.0.1）：
   - **P0 正确性**：

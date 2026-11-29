@@ -1,0 +1,17 @@
+name: lsp-feishu
+label: Lark Streaming Platform
+kind: platform
+version: 0.0.1
+description: 把 Hermes 接到本平台（飞书流式卡片）；壳不连飞书，只连本机平台
+author: lark-streaming-platform
+requires_env:
+  - name: LSP_PLATFORM_URL
+    description: "本平台壳端点（默认 ws://127.0.0.1:7811）"
+    prompt: "Platform shell URL"
+    password: false
+optional_env:
+  - name: LSP_HERMES_HOME_CHAT
+    description: "cron 投递默认 chat"
+    password: false
+python_dependencies:
+  - "websockets>=12,<14"

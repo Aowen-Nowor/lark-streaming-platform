@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+
+  # 冻结的 Python 参考实现（对照 oracle）：只跑它自己的历史测试，允许失败告警
+  # 而不阻断主流水线——它不再是被交付的实现，只是行为参照物。
+  legacy-python:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e "./legacy/python[gateway,dev]" || pip install httpx pyyaml aiohttp cryptography pytest pytest-asyncio
+      - working-directory: legacy/python
+        run: python -m pytest -q
