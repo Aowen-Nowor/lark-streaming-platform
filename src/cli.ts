@@ -7,6 +7,7 @@
  *   FEISHU_VERIFICATION_TOKEN / FEISHU_ENCRYPT_KEY  卡片回调验签（缺 token → 回调端点 503）
  *   LSP_AGENT=codex|dsh|hermes                   默认 runtime
  *   LSP_CALLBACK_PORT=7810                       卡片回调端口
+ *   LSP_PANEL_DEFAULT_EXPANDED=0|1               面板默认折叠（默认 0）
  *   LSP_LOG_LEVEL=info|warn|error
  *   LSP_CODEX_CWD / LSP_DSH_CWD                  子进程工作目录
  */
@@ -16,6 +17,7 @@ import { FeishuEdge } from "./feishu/edge.js";
 import { FeishuTransport } from "./transport/client.js";
 import { CodexRuntime, DshRuntime, HermesRuntime, type AgentRuntime, type RuntimeContext } from "./runtime/index.js";
 import { SessionRouter } from "./session/router.js";
+import { createSafeRuntimeEmit, FallbackTextAggregator } from "./runtime/fallback.js";
 
 function env(key: string, fallback = ""): string {
   return process.env[key]?.trim() || fallback;
@@ -33,18 +35,19 @@ async function main(): Promise<void> {
   const now = (): number => Date.now() / 1000;
   const runtimes = new Map<string, AgentRuntime>();
   let engineRef: StreamingEngine | null = null;
+  let fallback: FallbackTextAggregator;
 
   const makeCtx = (name: string): RuntimeContext => ({
-    emit: async (event) => {
-      if (!engineRef) return;
-      const ack = await engineRef.submit(event);
-      if (ack.verdict !== "consumed") {
-        // 降级履行：卡片路径失败 → 原生文本，消息永不丢
-        const text = typeof event.payload.text === "string" ? event.payload.text : "";
-        if (text) await transport.sendText(event.chat_id, text);
-        console.warn(`[cli] ${name} frame ${event.event} not consumed (${ack.detail ?? ack.verdict}) → native text`);
-      }
-    },
+    emit: createSafeRuntimeEmit({
+      runtimeName: name,
+      submit: async (event) => engineRef
+        ? engineRef.submit(event)
+        : { frame_id: event.frame_id, verdict: "degraded", detail: "engine_unavailable" },
+      get fallback() {
+        return fallback;
+      },
+      logger: console,
+    }),
     newTurnId: () => `t_${Date.now().toString(36)}_${(turnSeq += 1)}`,
     now,
     log: console,
@@ -57,8 +60,11 @@ async function main(): Promise<void> {
     verificationToken: env("FEISHU_VERIFICATION_TOKEN"),
     encryptKey: env("FEISHU_ENCRYPT_KEY"),
   });
+  fallback = new FallbackTextAggregator(transport, console, 300, (chatId, turnId) =>
+    engineRef?.presentation(chatId, turnId) ?? { text: "", pending: false });
 
   const engine = new StreamingEngine(transport, {
+    settings: { panelDefaultExpanded: env("LSP_PANEL_DEFAULT_EXPANDED", "0") === "1" },
     onLifecycle: (ev) => console.info(`[lifecycle] ${ev.type} ${ev.detail ?? ""}`),
   });
   engineRef = engine;
@@ -84,13 +90,25 @@ async function main(): Promise<void> {
     callbackPort: Number(env("LSP_CALLBACK_PORT", "7810")),
     onInbound: async (envIn) => router.handleInbound(envIn),
     onInteraction: async (requestId, resolution) => router.handleInteractionResponse(requestId, resolution),
-    onControl: async (chatId, control) => {
-      if (control === "stop") await router.handleInbound({
-        v: 2,
-        intent: "user.interrupt",
-        frame_id: `ctl_${Date.now()}`,
-        chat_id: chatId,
-      });
+    onControl: async (chatId, control, senderId) => {
+      console.info(
+        `[cli] control dispatch ts=${new Date().toISOString()} chat=${chatId} ` +
+        `control=${control} operator=${senderId ?? "<missing>"}`,
+      );
+      if (control === "stop") {
+        try {
+          await router.handleInbound({
+            v: 2,
+            intent: "user.interrupt",
+            frame_id: `ctl_${Date.now()}`,
+            chat_id: chatId,
+          });
+          console.info(`[cli] interrupt result=success ts=${new Date().toISOString()} chat=${chatId}`);
+        } catch (err) {
+          console.error(`[cli] interrupt result=error ts=${new Date().toISOString()} chat=${chatId}: ${String(err)}`);
+          throw err;
+        }
+      }
     },
   });
 

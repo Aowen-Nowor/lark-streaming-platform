@@ -68,6 +68,10 @@ export function decide(box: ChatBox, ev: OutboundEnvelope, settings: EngineSetti
 
   const turn: TurnState | null = box.turn;
 
+  if (name === OutboundEvent.TURN_ABORT && ev.turn_id && box.sealed.some((t) => t.turnId === ev.turn_id)) {
+    return { action: Action.IGNORE, owner: "turn_abort_idempotent" };
+  }
+
   // 跨回合帧：已有活跃卡但帧属于别的回合 → 一律 fallback（永不误入新卡）
   if (
     turn &&

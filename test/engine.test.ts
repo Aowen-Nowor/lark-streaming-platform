@@ -18,13 +18,131 @@ function make(): { engine: StreamingEngine; transport: FakeTransport; clock: { t
 }
 
 describe("完整回合", () => {
+  it.each([
+    { replyTo: "om_trigger", expectedReplyCalls: 1, expectedSendCalls: 0 },
+    { replyTo: undefined, expectedReplyCalls: 0, expectedSendCalls: 1 },
+  ])("按触发消息锚定首卡且只调用相应发送接口：%j", async ({ replyTo, expectedReplyCalls, expectedSendCalls }) => {
+    const { engine, transport } = make();
+    try {
+      await engine.submit(frame("turn.start", replyTo ? { reply_to: replyTo } : {}));
+
+      expect(transport.counts.replyCardById ?? 0).toBe(expectedReplyCalls);
+      expect(transport.counts.sendCardByIdToChat ?? 0).toBe(expectedSendCalls);
+      if (replyTo) expect(transport.callsOf("replyCardById")[0]).toMatchObject({ messageId: replyTo });
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it("面板默认折叠设置同时控制流式更新和定稿卡", async () => {
+    const transport = new FakeTransport();
+    const engine = new StreamingEngine(transport as unknown as FeishuTransport, {
+      settings: { panelDefaultExpanded: true, clarifyWindowSec: 0, panelFlushSec: 0, gcSweepSec: 300 },
+      logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+    });
+    try {
+      await engine.submit(frame("turn.start"));
+      await engine.submit(frame("tool.start", { tool: "terminal" }));
+      const panelFrom = (card: unknown) =>
+        ((card as { body: { elements: Record<string, unknown>[] } }).body.elements)
+          .find((element) => element.tag === "collapsible_panel");
+      const streamUpdate = transport.callsOf("cardkitUpdate").at(-1) as { card: unknown };
+      expect(panelFrom(streamUpdate.card)).toMatchObject({ expanded: true });
+
+      await engine.submit(frame("answer.final", { text: "done" }));
+      const sealed = transport.callsOf("cardkitCloseStreaming").at(-1) as { card: unknown };
+      expect(panelFrom(sealed.card)).toMatchObject({ expanded: true });
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it.each([false, true])("中断保留正文/面板、显示已停止并移除按钮（usage=%s）", async (withUsage) => {
+    const { engine, transport, clock } = make();
+    try {
+      await engine.submit(frame("turn.start"));
+      await engine.submit(frame("reasoning.delta", { text: "秋天散文大纲" }));
+      if (withUsage) {
+        await engine.submit(frame("answer.delta", { delta: "秋风吹过田野。" }));
+        await engine.submit(frame("usage", { input_tokens: 100, output_tokens: 66 }));
+      }
+      clock.t += 14.9;
+      const ack = await engine.submit(frame("turn.abort", { reason: "user_stop" }));
+      expect(ack.verdict).toBe("consumed");
+      expect(transport.counts.cardkitCloseStreaming).toBe(1);
+      const { card } = transport.callsOf("cardkitCloseStreaming")[0] as {
+        card: { config: { streaming_mode: boolean }; body: { elements: Record<string, unknown>[] } };
+      };
+      expect(card.config.streaming_mode).toBe(false);
+      const elements = card.body.elements;
+      expect(elements.some((e) => e.element_id === "lsp_stop")).toBe(false);
+      expect(JSON.stringify(card)).toContain("秋天散文大纲");
+      const footer = elements.find((e) => e.element_id === "footer_note")!;
+      expect(footer.content).toContain("took 14.9s");
+      expect(footer.i18n_content).toMatchObject({
+        zh_cn: expect.stringContaining("**已停止**"),
+        zh_tw: expect.stringContaining("**已停止**"),
+      });
+      if (withUsage) {
+        expect(JSON.stringify(card)).toContain("秋风吹过田野。");
+        expect(footer.content).toContain("tokens 100↑/66↓");
+      } else {
+        expect(footer.content).not.toContain("tokens");
+      }
+      expect(engine.snapshotHealth(false).active_cards).toBe(0);
+      // Different frame IDs reproduce adapter + stream-end duplicate aborts.
+      const writes = transport.calls.length;
+      expect((await engine.submit(frame("turn.abort", { reason: "user_stop" }))).verdict).toBe("consumed");
+      expect(transport.calls).toHaveLength(writes);
+      await engine.submit(frame("turn.start", {}, { turn: "t2" }));
+      const newTurnWrites = transport.calls.length;
+      expect((await engine.submit(frame("turn.abort", { reason: "user_stop" }))).verdict).toBe("consumed");
+      expect(transport.calls).toHaveLength(newTurnWrites);
+      expect(engine.snapshotHealth(false).active_cards).toBe(1);
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it("normal completion followed by late turn.abort is logged and never falls back to native text", async () => {
+    const transport = new FakeTransport();
+    const info = vi.fn();
+    const warn = vi.fn();
+    const engine = new StreamingEngine(transport as unknown as FeishuTransport, {
+      settings: { clarifyWindowSec: 0, panelFlushSec: 0, gcSweepSec: 300 },
+      logger: { info, warn, error: vi.fn() },
+    });
+    try {
+      await engine.submit(frame("turn.start"));
+      await engine.submit(frame("answer.final", { text: "完成的正文" }));
+      const writes = transport.calls.length;
+      const late = await engine.submit(frame("turn.abort", { reason: "user_stop" }));
+
+      expect(late.verdict).toBe("consumed");
+      expect(info).toHaveBeenCalledWith(expect.stringContaining("late turn.abort ignored"));
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("fallback"));
+      expect(transport.calls).toHaveLength(writes);
+      expect(transport.callsOf("sendText")).toEqual([]);
+    } finally {
+      await engine.close();
+    }
+  });
+
   it("200937 传输退避成功后引擎继续流式并定稿，不降级", async () => {
     let streamAttempts = 0;
+    let streamingClosed = false;
     const delay = vi.fn(async (_ms: number) => undefined);
-    const mockFetch = vi.fn<typeof fetch>(async (url) => {
+    const mockFetch = vi.fn<typeof fetch>(async (url, init) => {
       const path = new URL(String(url)).pathname;
       if (path.endsWith("/auth/v3/tenant_access_token/internal")) {
         return Response.json({ code: 0, tenant_access_token: "token", expire: 7200 });
+      }
+      if (path.endsWith("/content") && streamingClosed) {
+        return Response.json({ code: CODE.STREAMING_CLOSED, msg: "streaming closed" });
+      }
+      if (path.endsWith("/cards/card-1") && init?.body) {
+        const body = JSON.parse(String(init.body));
+        streamingClosed = JSON.parse(body.card.data).config.streaming_mode === false;
       }
       if (path.endsWith("/content") && ++streamAttempts <= 3) {
         return Response.json({ code: CODE.CARD_RATE_LIMIT, msg: "card updated too frequently" });
@@ -71,6 +189,37 @@ describe("完整回合", () => {
     expect(transport.counts.sendCardByIdToChat).toBe(1);
     expect(transport.counts.cardkitStreamElement).toBeGreaterThanOrEqual(2);
     expect(transport.counts.cardkitCloseStreaming).toBe(1);
+    await engine.close();
+  });
+
+  it("200 个并发 answer.delta 合并为有界卡片更新且不击穿队列", async () => {
+    const { engine, transport } = make();
+    await engine.submit(frame("turn.start"));
+
+    const pending = Array.from({ length: 200 }, (_, i) =>
+      engine.submit(frame("answer.delta", { delta: String(i % 10) })),
+    );
+    const burstDepth = (engine.snapshotHealth(true).chats as Record<string, { queue_depth: number }>)["oc_test"]?.queue_depth;
+    const acks = await Promise.all(pending);
+
+    expect(acks.every((ack) => ack.verdict === "consumed")).toBe(true);
+    expect(burstDepth).toBeLessThan(64);
+    expect((engine.snapshotHealth(true).chats as Record<string, { queue_depth: number }>)["oc_test"]?.queue_depth).toBeLessThanOrEqual(1);
+    expect(transport.counts.cardkitStreamElement).toBeLessThanOrEqual(2);
+    expect((transport.callsOf("cardkitStreamElement").at(-1) as { content: string }).content).toBe(
+      Array.from({ length: 200 }, (_, i) => String(i % 10)).join(""),
+    );
+    await engine.close();
+  });
+
+  it("reasoning.delta 仍立即生成面板行", async () => {
+    const { engine, transport } = make();
+    await engine.submit(frame("turn.start"));
+    const ack = await engine.submit(frame("reasoning.delta", { text: "先分析条件" }));
+    const chat = (engine.snapshotHealth(true).chats as Record<string, { panel_rows: number }>)["oc_test"];
+    expect(ack.verdict).toBe("consumed");
+    expect(chat?.panel_rows).toBe(1);
+    expect(transport.counts.cardkitUpdate).toBeGreaterThanOrEqual(1);
     await engine.close();
   });
 

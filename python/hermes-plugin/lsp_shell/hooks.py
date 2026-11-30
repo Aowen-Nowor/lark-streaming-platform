@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any, Callable
 
 logger = logging.getLogger("lsp.hermes_shell.hooks")
@@ -20,7 +21,20 @@ class Hooks:
     def __init__(self) -> None:
         self._chat_by_session: dict[str, str] = {}
         self._last_chat_id: str | None = None
+        # Keep the most recently observed Hermes session scoped to its chat.
+        # Interrupt state is tracked separately by ShellBridge's active turn.
+        self._active_session_by_chat: dict[str, str] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
+        # Durable shell service, never a per-connection websocket. Hooks continue
+        # buffering events while _active_bridge is cleared during disconnection.
+        self._buffer_bridge: Any | None = None
+
+    def bind_bridge(self, bridge: Any) -> None:
+        self._buffer_bridge = bridge
+
+    def unbind_bridge(self, bridge: Any) -> None:
+        if self._buffer_bridge is bridge:
+            self._buffer_bridge = None
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -30,6 +44,18 @@ class Hooks:
             self._last_chat_id = chat_id
         if session_id and chat_id:
             self._chat_by_session[session_id] = chat_id
+            self._active_session_by_chat[chat_id] = session_id
+
+    def active_session_for(self, chat_id: str) -> str | None:
+        """Return the most recently active Hermes session for a platform chat."""
+        return self._active_session_by_chat.get(chat_id)
+
+    def mark_active(self, session_id: str, chat_id: str | None = None) -> str | None:
+        """Refresh the chat keyed mapping from a real Hermes hook callback."""
+        resolved = chat_id or self.chat_of(session_id)
+        if resolved and session_id:
+            self.remember(session_id, resolved)
+        return resolved
 
     def chat_of(self, session_id: str) -> str | None:
         remembered = self._chat_by_session.get(session_id)
@@ -47,7 +73,7 @@ class Hooks:
         from .adapter import LspPlatformAdapter
 
         # 由 adapter 实例在 connect 时注册；没有实例就静默跳过（CLI 场景）
-        return getattr(LspPlatformAdapter, "_active_bridge", None)
+        return getattr(LspPlatformAdapter, "_active_bridge", None) or self._buffer_bridge
 
     def _fire(self, coro) -> None:
         loop = self._loop
@@ -63,9 +89,10 @@ class Hooks:
     def handler(self, name: str) -> Callable[..., Any]:
         def on_stream_delta(delta: str = "", kind: str = "text", session_id: str = "", **_: Any) -> None:
             logger.debug("hook=%s session_id=%s delta_len=%d", "on_stream_delta", session_id, len(delta or ""))
-            bridge, chat = self._bridge(), self.chat_of(session_id)
+            chat = self.mark_active(session_id)
+            bridge = self._bridge()
             if bridge is None or chat is None:
-                logger.debug(
+                logger.warning(
                     "hook=on_stream_delta skipped: bridge_missing=%s chat_missing=%s session_id=%s",
                     bridge is None,
                     chat is None,
@@ -77,9 +104,20 @@ class Hooks:
             self._fire(bridge.delta(chat, delta) if kind == "text" else bridge.reasoning(chat, delta))
 
         def on_stream_end(final_text: str = "", finished: bool = True, session_id: str = "", **_: Any) -> None:
-            logger.debug("hook=%s session_id=%s final_len=%d", "on_stream_end", session_id, len(final_text or ""))
-            bridge, chat = self._bridge(), self.chat_of(session_id)
-            if bridge is None or chat is None or not finished:
+            logger.info(
+                "hook=on_stream_end ts=%s finished=%s session_id=%s final_len=%d",
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                finished,
+                session_id or "<missing>",
+                len(final_text or ""),
+            )
+            chat = self.mark_active(session_id)
+            bridge = self._bridge()
+            if bridge is None or chat is None:
+                return
+            if not finished:
+                turn_id = bridge.active_turn_for(chat)
+                self._fire(bridge.abort(chat, "user_stop", turn_id=turn_id))
                 return
             # 终值由 adapter.send 承担（避免重复上卡），这里只补一次快照
             if final_text:
@@ -93,7 +131,8 @@ class Hooks:
             **_: Any,
         ) -> None:
             logger.debug("hook=%s session_id=%s", "post_tool_call", session_id)
-            bridge, chat = self._bridge(), self.chat_of(session_id)
+            chat = self.mark_active(session_id)
+            bridge = self._bridge()
             if bridge is None or chat is None:
                 return
             self._fire(bridge.tool(chat, tool_name, status, float(duration_ms)))
@@ -106,7 +145,8 @@ class Hooks:
             **_: Any,
         ) -> None:
             logger.debug("hook=%s session_id=%s", "on_human_input_request", session_id)
-            bridge, chat = self._bridge(), self.chat_of(session_id)
+            chat = self.mark_active(session_id)
+            bridge = self._bridge()
             if bridge is None or chat is None or not request_id:
                 return
             mapped = "approval" if kind == "approval" else "secret" if kind == "sudo" else "clarify"
@@ -124,7 +164,8 @@ class Hooks:
 
         def subagent_start(subagent_id: str = "", role: str = "", goal: str = "", session_id: str = "", **_: Any) -> None:
             logger.debug("hook=%s session_id=%s", "subagent_start", session_id)
-            bridge, chat = self._bridge(), self.chat_of(session_id)
+            chat = self.mark_active(session_id)
+            bridge = self._bridge()
             if bridge is None or chat is None:
                 return
             self._fire(
@@ -144,7 +185,8 @@ class Hooks:
             subagent_id: str = "", child_status: str = "done", child_summary: str = "", session_id: str = "", **_: Any
         ) -> None:
             logger.debug("hook=%s session_id=%s", "subagent_stop", session_id)
-            bridge, chat = self._bridge(), self.chat_of(session_id)
+            chat = self.mark_active(session_id)
+            bridge = self._bridge()
             if bridge is None or chat is None:
                 return
             self._fire(
@@ -162,7 +204,8 @@ class Hooks:
 
         def post_api_request(usage: dict | None = None, session_id: str = "", **_: Any) -> None:
             logger.debug("hook=%s session_id=%s", "post_api_request", session_id)
-            bridge, chat = self._bridge(), self.chat_of(session_id)
+            chat = self.mark_active(session_id)
+            bridge = self._bridge()
             if bridge is None or chat is None or not isinstance(usage, dict):
                 return
             self._fire(

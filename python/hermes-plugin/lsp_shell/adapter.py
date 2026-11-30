@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from typing import Any
 
 from . import ShellBridge, _frame
@@ -22,6 +23,10 @@ CHAT_PREFIX = "lsp:"
 def _split_chat(chat_id: str) -> str:
     """平台 chat_id → 发回平台的 chat_id（去掉平台加的命名空间前缀）。"""
     return chat_id[len(CHAT_PREFIX):] if chat_id.startswith(CHAT_PREFIX) else chat_id
+
+
+def _timestamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 class LspPlatformAdapter:  # pragma: no cover - 需要 Hermes 真机
@@ -49,10 +54,10 @@ class LspPlatformAdapter:  # pragma: no cover - 需要 Hermes 真机
         if not self._started:
             await self.bridge.start()
             self._started = True
-        LspPlatformAdapter._active_bridge = self.bridge
         from .hooks import get_hooks
 
         get_hooks().bind_loop(asyncio.get_running_loop())
+        get_hooks().bind_bridge(self.bridge)
         self._mark_connected()
         return True
 
@@ -84,15 +89,92 @@ class LspPlatformAdapter:  # pragma: no cover - 需要 Hermes 真机
 
     async def _on_platform_inbound(self, msg: dict[str, Any]) -> None:
         chat_id = str(msg.get("chat_id", ""))
+        if msg.get("type") == "interrupt":
+            received_at = _timestamp()
+            try:
+                from .hooks import get_hooks
+
+                target = _split_chat(chat_id)
+                hooks = get_hooks()
+                supplied_session = str(msg.get("session_key") or msg.get("session_id") or "")
+                if supplied_session:
+                    hooks.remember(supplied_session, target)
+                session_key = hooks.active_session_for(target) or supplied_session
+                source = "mapping" if session_key else "fallback"
+                session_key = session_key or f"agent:main:lsp_feishu:dm:{CHAT_PREFIX}{target}"
+                requested_turn = str(msg.get("turn_id") or "")
+                logger.info(
+                    "interrupt received ts=%s chat=%s session_key=%s source=%s turn_id=%s",
+                    received_at,
+                    target,
+                    session_key,
+                    source,
+                    requested_turn or "<missing>",
+                )
+                interrupt = getattr(self, "interrupt_session_activity", None)
+                if not callable(interrupt):
+                    logger.warning("interrupt unavailable ts=%s chat_id=%s session_key=%s", _timestamp(), target, session_key)
+                    return
+                try:
+                    await interrupt(session_key, target)
+                    logger.info(
+                        "interrupt result=success ts=%s chat=%s session_key=%s source=%s",
+                        _timestamp(),
+                        target,
+                        session_key,
+                        source,
+                    )
+                except Exception:
+                    logger.warning(
+                        "interrupt failed ts=%s chat_id=%s session_key=%s source=%s",
+                        _timestamp(),
+                        target,
+                        session_key,
+                        source,
+                        exc_info=True,
+                    )
+                    return
+                active_turn = self.bridge.active_turn_for(target)
+                if active_turn is None:
+                    logger.warning(
+                        "interrupt target idle ts=%s chat_id=%s session_key=%s; turn.abort skipped",
+                        _timestamp(),
+                        target,
+                        session_key,
+                    )
+                    return
+                if requested_turn and requested_turn != active_turn:
+                    logger.warning(
+                        "interrupt turn mismatch ts=%s chat_id=%s requested=%s active=%s; turn.abort skipped",
+                        _timestamp(),
+                        target,
+                        requested_turn,
+                        active_turn,
+                    )
+                    return
+                emitted = await self.bridge.abort(target, "user_stop", turn_id=active_turn)
+                logger.info(
+                    "bridge.abort emitted ts=%s chat=%s turn_id=%s sent=%s",
+                    _timestamp(),
+                    target,
+                    active_turn,
+                    emitted,
+                )
+            except Exception:
+                logger.warning("interrupt failed ts=%s chat_id=%s", _timestamp(), chat_id, exc_info=True)
+            return
         if chat_id:
             from .hooks import get_hooks
 
-            get_hooks().remember(str(msg.get("session_id") or ""), _split_chat(chat_id))
-        if msg.get("type") == "interrupt":
-            interrupt = getattr(self, "interrupt_session_activity", None)
-            if callable(interrupt):
-                await interrupt(_split_chat(chat_id))
-            return
+            session_id = str(msg.get("session_id") or "")
+            get_hooks().remember(session_id, _split_chat(chat_id))
+            logger.info(
+                "platform inbound ts=%s chat=%s session_id=%s session_source=%s",
+                _timestamp(),
+                _split_chat(chat_id),
+                session_id or "<not-provided-by-platform>",
+                "platform" if session_id else "awaiting-hook-session_id",
+            )
         from gateway.platforms.event import MessageEvent, MessageType
 
         source = self.build_source(

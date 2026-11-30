@@ -126,12 +126,17 @@ export function buildPanelRow(row: PanelRow, theme: Theme): Record<string, unkno
 }
 
 /** 面板容器（懒渲染：无行时整块不出现） */
-export function buildPanelElement(rows: PanelRow[], theme: Theme, title: string): Record<string, unknown> | null {
+export function buildPanelElement(
+  rows: PanelRow[],
+  theme: Theme,
+  title: string,
+  expanded = false,
+): Record<string, unknown> | null {
   if (rows.length === 0) return null;
   return {
     tag: "collapsible_panel",
     element_id: PANEL_ELEMENT_ID,
-    expanded: true,
+    expanded,
     header: {
       title: { tag: "markdown", content: sanitizeMarkdown(title || theme.panelTitleDefault) },
       vertical_align: "center",
@@ -153,21 +158,33 @@ export function buildAnswerElement(content: string): Record<string, unknown> {
 /** 页脚（定稿后一次性出现；重复定稿不重放） */
 export function buildFooterElements(stats: FooterStats, theme: Theme): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [{ tag: "hr" }];
-  const parts: string[] = [];
-  if (stats.durationMs) parts.push(`${textEn(theme, "footer_duration")} ${formatDuration(stats.durationMs)}`);
-  if (stats.model) parts.push(`${textEn(theme, "footer_model")} ${stats.model}`);
-  if (stats.contextMax) parts.push(`${textEn(theme, "cost_context")} ${stats.contextUsed ?? 0}/${stats.contextMax}`);
-  if (stats.usage) {
-    parts.push(
-      `${textEn(theme, "cost_tokens")} ${stats.usage.inputTokens}↑/${stats.usage.outputTokens}↓` +
-        (stats.usage.reasoningTokens ? ` (reason ${stats.usage.reasoningTokens})` : ""),
-    );
-  }
-  if (stats.jobId) parts.push(`${textEn(theme, "footer_job")} ${stats.jobId}`);
-  if (stats.isAborted) parts.push(`**${textEn(theme, "stopped")}**${stats.abortReason ? ` · ${stats.abortReason}` : ""}`);
-  if (stats.isError) parts.push(`**${textEn(theme, "status_failed")}**`);
-  if (parts.length) {
-    out.push({ tag: "markdown", element_id: FOOTER_ELEMENT_ID, content: sanitizeMarkdown(parts.join(" · ")) });
+  const content = (language: 0 | 1): string => {
+    const label = (key: string) => t(theme, key)[language];
+    const parts: string[] = [];
+    if (stats.durationMs) parts.push(`${label("footer_duration")} ${formatDuration(stats.durationMs)}`);
+    if (stats.model) parts.push(`${label("footer_model")} ${stats.model}`);
+    if (stats.contextMax) parts.push(`${label("cost_context")} ${stats.contextUsed ?? 0}/${stats.contextMax}`);
+    if (stats.usage) {
+      parts.push(
+        `${label("cost_tokens")} ${stats.usage.inputTokens}↑/${stats.usage.outputTokens}↓` +
+          (stats.usage.reasoningTokens ? ` (reason ${stats.usage.reasoningTokens})` : ""),
+      );
+    }
+    if (stats.jobId) parts.push(`${label("footer_job")} ${stats.jobId}`);
+    if (stats.isAborted) {
+      const reason = stats.abortReason === "user_stop" ? "" : stats.abortReason;
+      parts.push(`**${label("stopped")}**${reason ? ` · ${reason}` : ""}`);
+    }
+    if (stats.isError) parts.push(`**${label("status_failed")}**`);
+    return sanitizeMarkdown(parts.join(" · "));
+  };
+  const en = content(0);
+  const zh = content(1);
+  if (en || zh) {
+    out.push({
+      tag: "markdown", element_id: FOOTER_ELEMENT_ID, content: en,
+      i18n_content: { en_us: en, zh_cn: zh, zh_tw: zh },
+    });
   }
   return out;
 }

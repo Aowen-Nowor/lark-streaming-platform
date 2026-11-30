@@ -225,6 +225,10 @@ export class FeishuEdge {
             : "";
 
     if (typeof value.lsp_control === "string") {
+      this.log.info(
+        `[edge] control received ts=${new Date().toISOString()} chat=${chatId || "<missing>"} ` +
+        `control=${String(value.lsp_control)} operator=${typeof operator === "string" ? operator : "<missing>"}`,
+      );
       // SDK 在 handler 返回后才发 ACK；控制操作也不阻塞 3 秒应答窗口。
       if (chatId) {
         void Promise.resolve()

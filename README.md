@@ -47,6 +47,7 @@ export FEISHU_APP_ID=cli_xxx
 export FEISHU_APP_SECRET=xxx
 export FEISHU_VERIFICATION_TOKEN=xxx      # HTTP 备用回调验签
 export LSP_AGENT=codex                    # codex | dsh | hermes
+export LSP_PANEL_DEFAULT_EXPANDED=0       # 默认折叠；设为 1 可默认展开面板
 npm run dev
 ```
 

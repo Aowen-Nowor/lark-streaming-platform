@@ -90,7 +90,9 @@ export class DshRuntime extends BaseRuntime {
     const sessionId = this.sessions.get(input.chat_id)!;
     const turnId = this.ctx.newTurnId();
     this.turns.set(input.chat_id, turnId);
-    await this.ctx.emit(this.frame(input, "turn.start", turnId, {}));
+    await this.ctx.emit(this.frame(input, "turn.start", turnId, {
+      ...(input.message_id?.startsWith("om_") ? { reply_to: input.message_id } : {}),
+    }));
     await rpc.request("session/prompt", { sessionId, prompt: input.text ?? "" });
   }
 

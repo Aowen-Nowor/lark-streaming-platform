@@ -4,6 +4,7 @@
  */
 
 export interface EngineSettings {
+  panelDefaultExpanded: boolean;
   watchdogIdleSec: number;
   sessionRenewAgeSec: number;
   panelFlushSec: number;
@@ -23,13 +24,15 @@ const clamp = (v: unknown, lo: number, hi: number, dflt: number): number => {
 };
 
 export const DEFAULT_SETTINGS: EngineSettings = {
+  panelDefaultExpanded: false,
   watchdogIdleSec: 300,
   sessionRenewAgeSec: 540,
   panelFlushSec: 0.2,
   clarifyWindowSec: 1.2,
   cardTtlSec: 600,
   gcCooldownSec: 60,
-  pendingMax: 64,
+  // Streaming frames share one mailbox; reserve capacity for lifecycle barriers.
+  pendingMax: 16,
   degradeCooldownRateLimitSec: 60,
   degradeCooldownOtherSec: 30,
   gcSweepSec: 30,
@@ -37,13 +40,16 @@ export const DEFAULT_SETTINGS: EngineSettings = {
 
 export function normalizeSettings(input: Partial<EngineSettings> = {}): EngineSettings {
   return {
+    panelDefaultExpanded: typeof input.panelDefaultExpanded === "boolean"
+      ? input.panelDefaultExpanded
+      : DEFAULT_SETTINGS.panelDefaultExpanded,
     watchdogIdleSec: clamp(input.watchdogIdleSec ?? DEFAULT_SETTINGS.watchdogIdleSec, 60, 1800, 300),
     sessionRenewAgeSec: clamp(input.sessionRenewAgeSec ?? DEFAULT_SETTINGS.sessionRenewAgeSec, 60, 590, 540),
     panelFlushSec: clamp(input.panelFlushSec ?? DEFAULT_SETTINGS.panelFlushSec, 0, 5, 0.2),
     clarifyWindowSec: clamp(input.clarifyWindowSec ?? DEFAULT_SETTINGS.clarifyWindowSec, 0, 30, 1.2),
     cardTtlSec: clamp(input.cardTtlSec ?? DEFAULT_SETTINGS.cardTtlSec, 60, 86_400, 600),
     gcCooldownSec: clamp(input.gcCooldownSec ?? DEFAULT_SETTINGS.gcCooldownSec, 10, 3600, 60),
-    pendingMax: Math.round(clamp(input.pendingMax ?? DEFAULT_SETTINGS.pendingMax, 8, 4096, 64)),
+    pendingMax: Math.round(clamp(input.pendingMax ?? DEFAULT_SETTINGS.pendingMax, 8, 4096, 16)),
     degradeCooldownRateLimitSec: clamp(
       input.degradeCooldownRateLimitSec ?? DEFAULT_SETTINGS.degradeCooldownRateLimitSec,
       5,

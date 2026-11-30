@@ -29,6 +29,17 @@ function elementIds(card: Record<string, unknown>): string[] {
 }
 
 describe("卡片三产物", () => {
+  it("无耗时/usage 的中断页脚只显示已停止", () => {
+    const card = renderSealedCard({
+      answer: "", panelRows: [], panelTitle: "agent loop", footer: { isAborted: true, abortReason: "user_stop" },
+    }, DEFAULT_THEME);
+    const elements = (card.body as { elements: Record<string, unknown>[] }).elements;
+    expect(elements.find((e) => e.element_id === FOOTER_ELEMENT_ID)).toMatchObject({
+      content: "**Stopped**",
+      i18n_content: { zh_cn: "**已停止**", zh_tw: "**已停止**" },
+    });
+  });
+
   it("默认卡壳声明繁体 locale，通用文案与停止按钮沿用简体中文", () => {
     const card = renderInitialCard(DEFAULT_THEME);
     expect(card.config).toMatchObject({ locales: ["en_us", "zh_cn", "zh_tw"] });
@@ -182,9 +193,10 @@ describe("折叠面板行样式", () => {
 
   it("面板保持原 header 与间距，不生成未确认支持的 divider", () => {
     expect(buildPanelElement([], DEFAULT_THEME, "标题")).toBeNull();
-    const panel = buildPanelElement([{ kind: "tool", toolName: "terminal" }, { kind: "thinking", roundIndex: 1, text: "小结" }], DEFAULT_THEME, "标题")!;
+    const rows = [{ kind: "tool" as const, toolName: "terminal" }, { kind: "thinking" as const, roundIndex: 1, text: "小结" }];
+    const panel = buildPanelElement(rows, DEFAULT_THEME, "标题")!;
     expect(panel).toMatchObject({
-      tag: "collapsible_panel", expanded: true, vertical_spacing: "8px",
+      tag: "collapsible_panel", expanded: false, vertical_spacing: "8px",
       header: {
         title: { tag: "markdown", content: "标题" }, vertical_align: "center",
         icon: { tag: "standard_icon", token: "down_outlined", size: "16px 16px" },
@@ -192,6 +204,13 @@ describe("折叠面板行样式", () => {
       },
     });
     expect((panel.elements as { tag: string }[]).map((e) => e.tag)).toEqual(["div", "div"]);
+
+    const state = { answer: "回答", panelTitle: "标题", panelRows: rows };
+    const elements = (card: Record<string, unknown>) => (card.body as { elements: Record<string, unknown>[] }).elements;
+    expect(elements(renderFullCard(state, DEFAULT_THEME))[0]).toMatchObject({ expanded: false });
+    expect(elements(renderSealedCard(state, DEFAULT_THEME))[0]).toMatchObject({ expanded: false });
+    expect(elements(renderFullCard(state, DEFAULT_THEME, true))[0]).toMatchObject({ expanded: true });
+    expect(elements(renderSealedCard(state, DEFAULT_THEME, true))[0]).toMatchObject({ expanded: true });
   });
 
   it("大量面板行受元素上限保护，同时保留 answer 与页脚", () => {

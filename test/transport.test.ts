@@ -111,6 +111,8 @@ describe("错误分类（知识冻结原样）", () => {
     expect(isTransientError(new FeishuError("frequent", CODE.CARD_RATE_LIMIT))).toBe(true);
     expect(isRateLimitError(new FeishuError("rate", CODE.RATE_LIMIT))).toBe(true);
     expect(isRateLimitError(new FeishuError("frequent", CODE.CARD_RATE_LIMIT))).toBe(true);
+    expect(isTransientError(new FeishuError("chat rate limit", CODE.CHAT_RATE_LIMIT))).toBe(true);
+    expect(isRateLimitError(new FeishuError("chat rate limit", CODE.CHAT_RATE_LIMIT))).toBe(true);
   });
 
   it("只有锚点确定性失效才允许换通道（Q10）", () => {
@@ -149,7 +151,7 @@ describe("parseApiResponse", () => {
 });
 
 describe("retryTransient", () => {
-  it.each([CODE.CARD_RATE_LIMIT, CODE.RATE_LIMIT])("%i 按 1/3/6 秒退避", async (code) => {
+  it.each([CODE.CARD_RATE_LIMIT, CODE.RATE_LIMIT, CODE.CHAT_RATE_LIMIT])("%i 按 1/3/6 秒退避", async (code) => {
     const delay = vi.fn(noSleep);
     let attempts = 0;
     await expect(retryTransient("limited", async () => {

@@ -31,6 +31,8 @@ export const CODE = {
   MSG_DELETED: 231003,
   /** per-API 频率限制（HTTP 400 承载） */
   RATE_LIMIT: 99991400,
+  /** 群聊原生文本发送限频（2026-11 真机错误码） */
+  CHAT_RATE_LIMIT: 230020,
 } as const;
 
 /** 仅这些码算「锚点确定性失效」——传输结果未知不算（否则会双卡竞速） */
@@ -48,6 +50,7 @@ export const TRANSIENT_CODES: ReadonlySet<number> = new Set([
   300000, // CardKit 通用内部错误
   CODE.RATE_LIMIT,
   CODE.CARD_RATE_LIMIT,
+  CODE.CHAT_RATE_LIMIT,
 ]);
 
 const RE_SUB_CODE = /ErrCode:\s*(\d+)/;
@@ -153,7 +156,7 @@ export function isTransientError(e: unknown): boolean {
 
 export function isRateLimitError(e: unknown): boolean {
   const code = codeOf(e);
-  return code === CODE.RATE_LIMIT || code === CODE.CARD_RATE_LIMIT;
+  return code === CODE.RATE_LIMIT || code === CODE.CARD_RATE_LIMIT || code === CODE.CHAT_RATE_LIMIT;
 }
 
 function httpHint(status?: number, bodySnippet?: string): string {

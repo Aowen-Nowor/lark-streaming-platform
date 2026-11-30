@@ -38,6 +38,7 @@ export interface TransportOptions {
   retry?: RetryOptions;
   /** 注入时钟（token 过期判定） */
   now?: () => number;
+  logger?: Pick<Console, "info">;
 }
 
 const ELEMENT_NOT_FOUND_RETRY_DELAYS = [0.2, 0.2, 0.2] as const;
@@ -60,6 +61,7 @@ export class FeishuTransport {
   private readonly doFetch: typeof fetch;
   private readonly retryOpts: RetryOptions;
   private readonly now: () => number;
+  private readonly log: Pick<Console, "info">;
   private token: TokenState | null = null;
   private tokenInFlight: Promise<string> | null = null;
   /** 观测面：各操作调用计数（e2e / 排障用） */
@@ -74,6 +76,7 @@ export class FeishuTransport {
     this.doFetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.retryOpts = opts.retry ?? {};
     this.now = opts.now ?? (() => Date.now());
+    this.log = opts.logger ?? console;
   }
 
   // ── token ──────────────────────────────────────────────────────────────
@@ -110,7 +113,31 @@ export class FeishuTransport {
 
   // ── HTTP 基座 ───────────────────────────────────────────────────────────
 
+  /** 每次实际 HTTP 尝试均可追踪；不记录请求正文或鉴权材料。 */
   private async rawRequest(
+    method: string,
+    path: string,
+    body: unknown,
+    operation: string,
+    authorized = true,
+    responseShape: "data" | "root" = "data",
+  ): Promise<unknown> {
+    const sequence = (body as { sequence?: number } | undefined)?.sequence;
+    const observed = operation.startsWith("cardkit_") && sequence !== undefined;
+    const cardId = path.split("/")[4] ?? "";
+    const context = `[transport] op=${operation} card=${cardId.slice(0, 12)} seq=${sequence}`;
+    if (observed) this.log.info(`${context} request`);
+    try {
+      const payload = await this.rawRequestOnce(method, path, body, operation, authorized, "root");
+      if (observed) this.log.info(`${context} response=${sanitizeMessage(JSON.stringify(payload))}`);
+      return responseShape === "root" ? payload : (payload as { data?: unknown }).data;
+    } catch (err) {
+      if (observed) this.log.info(`${context} error=${FeishuTransport.describe(err)}`);
+      throw err;
+    }
+  }
+
+  private async rawRequestOnce(
     method: string,
     path: string,
     body: unknown,
@@ -204,12 +231,21 @@ export class FeishuTransport {
 
   /** 全量更新（定稿 / 关闭流式 / 重开流式都走这条，settings 端点实测 404） */
   async cardkitUpdate(cardId: string, card: unknown, sequence = 0): Promise<void> {
-    assertCardSize(card);
+    await this.updateCard(cardId, card, sequence, "cardkit_update");
+  }
+
+  private async updateCard(cardId: string, card: unknown, sequence: number, operation: string): Promise<void> {
+    try {
+      assertCardSize(card);
+    } catch (err) {
+      this.log.info(`[transport] op=${operation} card=${cardId.slice(0, 12)} seq=${sequence} error=${FeishuTransport.describe(err)}`);
+      throw err;
+    }
     await this.request(
       "PUT",
       `/cardkit/v1/cards/${cardId}`,
       { card: { type: "card_json", data: JSON.stringify(card) }, sequence },
-      "cardkit_update",
+      operation,
     );
   }
 
@@ -218,7 +254,26 @@ export class FeishuTransport {
   }
 
   async cardkitReopenStreaming(cardId: string, card: unknown, sequence = 0): Promise<void> {
-    await this.cardkitUpdate(cardId, card, sequence);
+    await this.updateCard(cardId, card, sequence, "cardkit_reopen_streaming");
+  }
+
+  /**
+   * CardKit 无已知读回接口：用相同终值探测，仅 300309 能证实关闭。
+   * 此调用绝不走 seq 自愈或 reopen；成功反而说明仍可流式写入。
+   */
+  async cardkitVerifyClosed(cardId: string, elementId: string, content: string, sequence: number): Promise<boolean> {
+    try {
+      await this.request(
+        "PUT",
+        `/cardkit/v1/cards/${cardId}/elements/${elementId}/content`,
+        { content, sequence },
+        "cardkit_verify_closed",
+      );
+      return false;
+    } catch (err) {
+      if (err instanceof FeishuError && err.code === CODE.STREAMING_CLOSED) return true;
+      throw err;
+    }
   }
 
   // ── IM ──────────────────────────────────────────────────────────────────

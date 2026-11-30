@@ -72,6 +72,10 @@ export interface HermesRuntimeOptions {
   url: string;
   /** 断线重连上限（次）；超过后 runtime 标记不可用，核心走降级 */
   maxReconnects?: number;
+  reconnectDelayMs?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  firstEventTimeoutMs?: number;
 }
 
 export class HermesRuntime extends BaseRuntime {
@@ -80,6 +84,13 @@ export class HermesRuntime extends BaseRuntime {
   private connecting: Promise<void> | null = null;
   private reconnects = 0;
   private closed = false;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private heartbeatTimer?: ReturnType<typeof setTimeout>;
+  private pongTimer?: ReturnType<typeof setTimeout>;
+  private pingId = 0;
+  private awaitingPong?: number;
+  private readonly seenSequences = new Map<string, number>();
+  private readonly pendingInputs = new Map<string, { input: InboundEnvelope; timer: ReturnType<typeof setTimeout>; retried: boolean; delivered: boolean }>();
   private readonly openedTurnByChat = new Map<string, string>();
 
   constructor(
@@ -93,45 +104,160 @@ export class HermesRuntime extends BaseRuntime {
     return CAPS;
   }
 
-  private async ensure(): Promise<void> {
-    if (this.socket && this.socket.readyState === OPEN) return;
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer) return;
+    if (this.reconnects >= (this.opts.maxReconnects ?? 5)) {
+      this.ctx.log.error(`[hermes] reconnect exhausted after ${this.reconnects} attempts`);
+      return;
+    }
+    const delay = Math.min((this.opts.reconnectDelayMs ?? 250) * 2 ** this.reconnects, 5000);
+    this.reconnects += 1;
+    this.ctx.log.warn(`[hermes] reconnect #${this.reconnects} in ${delay}ms`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.ensure(true).catch((err: unknown) => {
+        this.ctx.log.error(`[hermes] reconnect failed: ${String(err)}`);
+        this.scheduleReconnect();
+      });
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    clearTimeout(this.heartbeatTimer);
+    clearTimeout(this.pongTimer);
+    this.awaitingPong = undefined;
+  }
+
+  private startHeartbeat(socket: SocketLike): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setTimeout(() => {
+      if (this.closed || this.socket !== socket) return;
+      const id = ++this.pingId;
+      this.awaitingPong = id;
+      this.pongTimer = setTimeout(() => this.dropLink("heartbeat timeout"), this.opts.heartbeatTimeoutMs ?? 3000);
+      this.pongTimer.unref?.();
+      try { this.sendRaw({ type: "ping", id }); } catch { /* sendRaw starts recovery */ }
+    }, this.opts.heartbeatIntervalMs ?? 5000);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private dropLink(reason: string): void {
+    this.ctx.log.error(`[hermes] shell link unhealthy: ${reason}`);
+    const socket = this.socket;
+    this.socket = null;
+    this.stopHeartbeat();
+    socket?.close();
+    this.scheduleReconnect();
+  }
+
+  private async ensure(reconnecting = false): Promise<void> {
+    if (this.closed) throw new Error("hermes runtime is closed");
+    if (this.socket?.readyState === OPEN) return;
     if (this.connecting) return this.connecting;
+    if (!reconnecting && this.reconnects > 0 && this.reconnects >= (this.opts.maxReconnects ?? 5) && !this.reconnectTimer) {
+      throw new Error("hermes reconnect limit reached");
+    }
     this.connecting = new Promise<void>((resolve, reject) => {
-      const Ctor = socketCtor();
-      const socket = new Ctor(this.opts.url);
-      const timer = setTimeout(() => {
+      const socket = new (socketCtor())(this.opts.url);
+      this.socket = socket;
+      let opened = false;
+      const fail = (reason: string) => {
+        clearTimeout(timer);
+        if (this.socket === socket) {
+          this.socket = null;
+          this.stopHeartbeat();
+          this.scheduleReconnect();
+        }
+        reject(new Error(reason));
         socket.close();
-        reject(new Error(`hermes shell connect timeout: ${this.opts.url}`));
-      }, 5000);
+      };
+      const timer = setTimeout(() => fail(`hermes shell connect timeout: ${this.opts.url}`), 5000);
       timer.unref?.();
       socket.addEventListener("open", () => {
         clearTimeout(timer);
-        this.socket = socket;
+        if (this.closed || this.socket !== socket) { socket.close(); return; }
+        opened = true;
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = undefined;
         this.reconnects = 0;
+        this.ctx.log.info("[hermes] shell connected (bridge rebound)");
+        this.startHeartbeat(socket);
+        // A half-open socket can accept send() while losing the inbound itself.
+        // Retry only unacknowledged delivery; Shell deduplicates message IDs.
+        for (const pending of this.pendingInputs.values()) {
+          if (!pending.delivered) {
+            try { this.sendRaw(this.inboundMessage(pending.input)); } catch { break; }
+          }
+        }
         resolve();
       });
-      socket.addEventListener("error", (ev) => {
-        clearTimeout(timer);
-        reject(new Error(`hermes shell connection error: ${String(ev)}`));
-      });
+      socket.addEventListener("error", () => fail("hermes shell connection error"));
       socket.addEventListener("message", (ev) => {
-        void this.onMessage(String(ev.data));
+        if (this.socket !== socket || this.closed) return;
+        void this.onMessage(String(ev.data)).catch((err: unknown) => {
+          this.ctx.log.error(`[hermes] receive failed: ${String(err)}`);
+        });
       });
       socket.addEventListener("close", () => {
+        clearTimeout(timer);
+        if (!opened) reject(new Error("hermes shell closed before open"));
+        if (this.socket !== socket) return;
         this.socket = null;
-        if (!this.closed && this.reconnects < (this.opts.maxReconnects ?? 5)) {
-          this.reconnects += 1;
-          this.ctx.log.warn(`[hermes] shell connection closed — reconnect #${this.reconnects}`);
-        }
+        this.stopHeartbeat();
+        this.ctx.log.warn("[hermes] shell connection closed");
+        this.scheduleReconnect();
       });
-    }).finally(() => {
-      this.connecting = null;
-    });
+    }).catch((err: unknown) => {
+      this.scheduleReconnect();
+      throw err;
+    }).finally(() => { this.connecting = null; });
     return this.connecting;
   }
 
   private sendRaw(msg: Record<string, unknown>): void {
-    this.socket?.send(JSON.stringify(msg));
+    try {
+      if (this.socket?.readyState !== OPEN) throw new Error("socket is not open");
+      this.socket.send(JSON.stringify(msg));
+    } catch (err) {
+      this.ctx.log.error(`[hermes] send failed (${String(msg.type)}): ${String(err)}`);
+      this.dropLink("send failed");
+      throw err;
+    }
+  }
+
+  private watchInput(input: InboundEnvelope, retried = false): void {
+    const key = input.chat_id;
+    const old = this.pendingInputs.get(key);
+    if (old) clearTimeout(old.timer);
+    const timer = setTimeout(() => {
+      void this.inputTimedOut(key).catch((err: unknown) => {
+        this.ctx.log.error(`[hermes] inbound watchdog failed: ${String(err)}`);
+      });
+    }, this.opts.firstEventTimeoutMs ?? 15000);
+    timer.unref?.();
+    this.pendingInputs.set(key, { input, timer, retried, delivered: retried ? (old?.delivered ?? false) : false });
+  }
+
+  private async inputTimedOut(key: string): Promise<void> {
+    const pending = this.pendingInputs.get(key);
+    if (!pending || this.closed) return;
+    if (!pending.retried) {
+      this.ctx.log.error(`[hermes] NO TURN EVENT for inbound ${pending.input.message_id} chat=${key}; forcing reconnect`);
+      this.dropLink("inbound first-event timeout");
+      // Delivery retries use message_id deduplication; running turns replay events.
+      this.watchInput(pending.input, true);
+      return;
+    }
+    this.pendingInputs.delete(key);
+    this.ctx.log.error(`[hermes] inbound ${pending.input.message_id} still has no events after reconnect`);
+    const turn = this.ctx.newTurnId();
+    await this.ctx.emit(this.frame(pending.input, OutboundEvent.TURN_START, turn, {
+      ...(pending.input.message_id?.startsWith("om_") ? { reply_to: pending.input.message_id } : {}),
+    }));
+    await this.ctx.emit(this.frame(pending.input, OutboundEvent.ANSWER_FINAL, turn, {
+      text: "⚠️ 与 Hermes 的连接异常，本轮未收到回复。请稍后重试。",
+    }));
   }
 
   async openSession(): Promise<void> {
@@ -140,7 +266,12 @@ export class HermesRuntime extends BaseRuntime {
 
   async send(input: InboundEnvelope): Promise<void> {
     await this.ensure();
-    this.sendRaw({
+    this.watchInput(input);
+    this.sendRaw(this.inboundMessage(input));
+  }
+
+  private inboundMessage(input: InboundEnvelope): Record<string, unknown> {
+    return {
       type: "inbound",
       intent: input.intent,
       chat_id: input.chat_id,
@@ -150,7 +281,7 @@ export class HermesRuntime extends BaseRuntime {
       text: input.text ?? "",
       attachments: input.attachments ?? [],
       reply_to: input.reply_to,
-    });
+    };
   }
 
   override async steer(chatId: string, text: string): Promise<void> {
@@ -159,8 +290,33 @@ export class HermesRuntime extends BaseRuntime {
   }
 
   override async interrupt(chatId: string): Promise<void> {
-    await this.ensure();
-    this.sendRaw({ type: "interrupt", chat_id: chatId });
+    this.ctx.log.info(`[hermes] interrupt requested ts=${new Date().toISOString()} chat=${chatId}`);
+    try {
+      await this.ensure();
+      this.ctx.log.info(`[hermes] interrupt ensure ok ts=${new Date().toISOString()} chat=${chatId}`);
+    } catch (err) {
+      this.ctx.log.error(
+        `[hermes] interrupt ensure failed ts=${new Date().toISOString()} chat=${chatId}: ${String(err)}`,
+      );
+      throw err;
+    }
+    const turnId = this.openedTurnByChat.get(chatId);
+    const message: Record<string, unknown> = {
+      type: "interrupt",
+      chat_id: chatId,
+      ...(turnId ? { turn_id: turnId } : {}),
+    };
+    try {
+      this.sendRaw(message);
+      this.ctx.log.info(
+        `[hermes] interrupt sendRaw ok ts=${new Date().toISOString()} chat=${chatId} turn=${turnId ?? "<none>"}`,
+      );
+    } catch (err) {
+      this.ctx.log.error(
+        `[hermes] interrupt sendRaw failed ts=${new Date().toISOString()} chat=${chatId}: ${String(err)}`,
+      );
+      throw err;
+    }
   }
 
   override async respondInteraction(requestId: string, resolution: { choice?: string; text?: string }): Promise<void> {
@@ -170,10 +326,13 @@ export class HermesRuntime extends BaseRuntime {
 
   async close(): Promise<void> {
     this.closed = true;
-    try {
-      this.sendRaw({ type: "shutdown" });
-    } catch {
-      /* 已断开 */
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.stopHeartbeat();
+    for (const pending of this.pendingInputs.values()) clearTimeout(pending.timer);
+    this.pendingInputs.clear();
+    if (this.socket?.readyState === OPEN) {
+      try { this.socket.send(JSON.stringify({ type: "shutdown" })); } catch { /* disconnected */ }
     }
     this.socket?.close();
     this.socket = null;
@@ -206,6 +365,15 @@ export class HermesRuntime extends BaseRuntime {
       this.ctx.log.warn("[hermes] non-JSON frame from shell — ignored");
       return;
     }
+    if (msg.type === "inbound_ack" && typeof msg.chat_id === "string") {
+      const pending = this.pendingInputs.get(msg.chat_id);
+      if (pending && pending.input.message_id === msg.message_id) pending.delivered = true;
+      return;
+    }
+    if (msg.type === "pong" && msg.id === this.awaitingPong && this.socket) {
+      this.startHeartbeat(this.socket);
+      return;
+    }
     if (msg.type === "event") {
       const parsed = parseOutbound(msg.event);
       if (!parsed.ok) {
@@ -213,15 +381,57 @@ export class HermesRuntime extends BaseRuntime {
         return;
       }
       const ev = parsed.value as OutboundEnvelope;
+      const stream = typeof msg.stream_id === "string" ? msg.stream_id : undefined;
+      const seq = typeof msg.seq === "number" ? msg.seq : undefined;
+      if (stream && seq !== undefined) {
+        if (seq <= (this.seenSequences.get(stream) ?? 0)) {
+          this.sendRaw({ type: "ack", stream_id: stream, seq });
+          return;
+        }
+        // Reserve before awaiting engine I/O, preserving fix12's concurrent batching.
+        this.seenSequences.set(stream, seq);
+      }
+      const pending = this.pendingInputs.get(ev.chat_id);
+      const matchesPendingInput = pending !== undefined &&
+        (msg.message_id === undefined || msg.message_id === pending.input.message_id);
+      const replyTo = matchesPendingInput && pending.input.message_id?.startsWith("om_")
+        ? pending.input.message_id
+        : undefined;
+      if (pending && matchesPendingInput && (ev.event === OutboundEvent.TURN_START || TURN_OPENING_EVENTS.has(ev.event) ||
+          ev.event === OutboundEvent.TURN_ABORT || ev.event === OutboundEvent.TURN_ENDED)) {
+        clearTimeout(pending.timer);
+        this.pendingInputs.delete(ev.chat_id);
+      }
+      const outboundEvent = ev.event === OutboundEvent.TURN_START && replyTo && typeof ev.payload.reply_to !== "string"
+        ? { ...ev, payload: { ...ev.payload, reply_to: replyTo } }
+        : ev;
       if (
         ev.turn_id &&
         this.openedTurnByChat.get(ev.chat_id) !== ev.turn_id &&
         TURN_OPENING_EVENTS.has(ev.event)
       ) {
-        await this.ctx.emit(this.frame(ev, OutboundEvent.TURN_START, ev.turn_id, {}));
+        // Reserve synchronously: WS callbacks overlap while card creation is
+        // awaiting I/O. Enqueue start before content without delaying the first
+        // content frame behind later callbacks (or synthesizing N duplicate starts).
+        this.openedTurnByChat.set(ev.chat_id, ev.turn_id);
+        void this.ctx.emit(this.frame(ev, OutboundEvent.TURN_START, ev.turn_id, {
+          ...(replyTo ? { reply_to: replyTo } : {}),
+        })).catch((err: unknown) => {
+          this.ctx.log.error(`[hermes] turn.start emit failed: ${String(err)}`);
+        });
+      }
+      if (ev.event === OutboundEvent.TURN_START && ev.turn_id) {
         this.openedTurnByChat.set(ev.chat_id, ev.turn_id);
       }
-      await this.ctx.emit(ev);
+      // ACK wire receipt before async card I/O can reorder cumulative ACKs.
+      if (stream && seq !== undefined) {
+        try { this.sendRaw({ type: "ack", stream_id: stream, seq }); } catch { /* replay will be deduplicated */ }
+      }
+      await this.ctx.emit(outboundEvent);
+      if (ev.event === OutboundEvent.ANSWER_FINAL || ev.event === OutboundEvent.TURN_ABORT ||
+          ev.event === OutboundEvent.TURN_ENDED) {
+        this.openedTurnByChat.delete(ev.chat_id);
+      }
       return;
     }
     if (msg.type === "log" && typeof msg.message === "string") {

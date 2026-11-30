@@ -19,17 +19,24 @@ export interface TrimReport {
   bytes: number;
 }
 
-function rowsBytes(rows: PanelRow[], theme: Theme, state: RenderState, streaming: boolean): number {
-  return measureCardBytes(renderCard(state, theme, { streaming, rows }).card);
+function rowsBytes(
+  rows: PanelRow[],
+  theme: Theme,
+  state: RenderState,
+  streaming: boolean,
+  panelDefaultExpanded: boolean,
+): number {
+  return measureCardBytes(renderCard(state, theme, { streaming, rows }, panelDefaultExpanded).card);
 }
 function renderCard(
   state: RenderState,
   theme: Theme,
   opts: { streaming: boolean; rows?: PanelRow[]; withFooter?: boolean },
+  panelDefaultExpanded = false,
 ): { card: Record<string, unknown> } {
   const rows = opts.rows ?? state.panelRows;
   const elements: Record<string, unknown>[] = [];
-  const panel = buildPanelElement(rows, theme, state.panelTitle);
+  const panel = buildPanelElement(rows, theme, state.panelTitle, panelDefaultExpanded);
   if (panel) elements.push(panel);
   elements.push(buildAnswerElement(sanitizeMarkdown(state.answer)));
   if (opts.streaming) elements.push(buildStopButton());
@@ -43,14 +50,19 @@ export interface TrimResult {
 }
 
 /** 裁剪到预算内（纯函数：不改输入，返回新状态与打点） */
-export function trimToBudget(state: RenderState, theme: Theme, budget = CARD_BYTE_BUDGET): TrimResult {
+export function trimToBudget(
+  state: RenderState,
+  theme: Theme,
+  budget = CARD_BYTE_BUDGET,
+  panelDefaultExpanded = false,
+): TrimResult {
   const report: TrimReport = { trimmedInterim: 0, trimmedThinkingRounds: 0, answerTruncated: false, bytes: 0 };
   const streaming = !state.footer;
   let rows = [...state.panelRows];
   let answer = state.answer;
 
   const currentRound = rows.reduce((max, r) => (r.kind === "thinking" ? Math.max(max, r.roundIndex ?? 0) : max), 0);
-  const size = () => rowsBytes(rows, theme, { ...state, answer, panelRows: rows }, streaming);
+  const size = () => rowsBytes(rows, theme, { ...state, answer, panelRows: rows }, streaming, panelDefaultExpanded);
 
   // 1) interim 行（最早的先丢）
   while (size() > budget) {
@@ -86,13 +98,13 @@ export function renderInitialCard(theme: Theme): Record<string, unknown> {
 }
 
 /** 流式中全量卡（面板 + answer + 停止按钮） */
-export function renderFullCard(state: RenderState, theme: Theme): Record<string, unknown> {
-  return renderCard(state, theme, { streaming: true }).card;
+export function renderFullCard(state: RenderState, theme: Theme, panelDefaultExpanded = false): Record<string, unknown> {
+  return renderCard(state, theme, { streaming: true }, panelDefaultExpanded).card;
 }
 
 /** 定稿卡（关流式 + 页脚；无停止按钮） */
-export function renderSealedCard(state: RenderState, theme: Theme): Record<string, unknown> {
-  return renderCard(state, theme, { streaming: false, withFooter: true }).card;
+export function renderSealedCard(state: RenderState, theme: Theme, panelDefaultExpanded = false): Record<string, unknown> {
+  return renderCard(state, theme, { streaming: false, withFooter: true }, panelDefaultExpanded).card;
 }
 
 /** 定稿第一步发送的 answer 终值（不经过面板/页脚） */

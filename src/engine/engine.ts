@@ -6,7 +6,7 @@
  * 1. 任何帧必得恰好一个 Ack；卡片 API 失败 → fallback/degraded，接入方走原生
  *    投递——不存在静默失败的帧。
  * 2. 定稿第一步（answer 终值）失败 = 致命；后续装饰步失败只告警（答案已送达，
- *    重发必重复）。
+ *    重发必重复）。关闭必须验证，失败重试一次并明确报错，不谎报定稿。
  * 3. 降级是 chat 级：冷却期内零 API，冷却期满下一帧即静默探测。
  */
 
@@ -17,6 +17,8 @@ import { isDefinitiveReplyAnchorError, isRateLimitError } from "../transport/err
 import { callWithSeqRecovery } from "../transport/seq.js";
 import {
   ANSWER_ELEMENT_ID,
+  FOOTER_ELEMENT_ID,
+  STOP_BUTTON_ID,
   DEFAULT_THEME,
   renderFullCard,
   renderInitialCard,
@@ -63,6 +65,26 @@ export interface EngineOptions {
 }
 
 const TERMINAL_TURN_PAYLOAD_KEYS = ["reason", "detail"] as const;
+const STREAM_INTERVAL_MS = 800;
+// Only lifecycle/interaction events are barriers. All render mutations share one
+// mailbox, including interleaved answer, reasoning, tool and snapshot frames.
+const STREAM_EVENTS = new Set<string>([
+  "answer.delta", "answer.snapshot", "reasoning.delta", "reasoning.end",
+  "thinking.delta", "thinking.round.end", "tool.start", "tool.updated", "tool.end",
+  "interim", "notice", "file.changed", "plan.updated", "subagent.started",
+  "subagent.finished", "artifact", "usage", "compaction",
+]);
+
+interface PendingStreamFrame {
+  event: OutboundEnvelope;
+  resolve: (ack: Ack) => void;
+}
+
+interface StreamSegment {
+  items: PendingStreamFrame[];
+  closed: boolean;
+  wake?: () => void;
+}
 
 export class StreamingEngine {
   private readonly transport: FeishuTransport;
@@ -74,6 +96,8 @@ export class StreamingEngine {
   private readonly chats = new Map<string, ChatBox>();
   /** requestId → 挂起交互的定位（路由用，不是状态事实源） */
   private readonly interactions = new Map<string, { chatId: string; turnId: string; interaction: Interaction }>();
+  /** One live mailbox per chat: render frames never enqueue individual API calls. */
+  private readonly streamSegments = new WeakMap<ChatBox, StreamSegment>();
   private closed = false;
   private sweeper?: ReturnType<typeof setInterval>;
 
@@ -95,10 +119,35 @@ export class StreamingEngine {
     const box = this.box(ev.chat_id);
     if (this.closed) return fallbackAck(ev.frame_id, "engine_shutdown");
 
+    if (!STREAM_EVENTS.has(ev.event)) this.closeStreamSegment(box);
+
     const now = this.clock();
     if (box.health === ChatHealth.DEGRADED) {
       if (now < box.degradedUntil) return degradedAck(ev.frame_id);
       box.health = ChatHealth.RECOVERING;
+    }
+    if (STREAM_EVENTS.has(ev.event)) {
+      const current = this.streamSegments.get(box);
+      if (current && !current.closed) {
+        return new Promise<Ack>((resolve) => {
+          current.items.push({ event: ev, resolve });
+          current.wake?.();
+          current.wake = undefined;
+        });
+      }
+      if (box.queueDepth >= this.settings.pendingMax) {
+        return fallbackAck(ev.frame_id, "queue_full:native_delivery");
+      }
+      const segment: StreamSegment = { items: [], closed: false };
+      this.streamSegments.set(box, segment);
+      const ack = new Promise<Ack>((resolve) => segment.items.push({ event: ev, resolve }));
+      void this.serial(box, () => this.flushStreamSegment(box, segment)).catch((err: unknown) => {
+        this.log.error("[engine] stream batch failed chat=" + box.chatId + ": " + this.errorText(err));
+        for (const item of segment.items.splice(0)) {
+          item.resolve(fallbackAck(item.event.frame_id, "stream_batch_failed"));
+        }
+      });
+      return ack;
     }
     if (box.queueDepth >= this.settings.pendingMax) {
       return fallbackAck(ev.frame_id, "queue_full:native_delivery");
@@ -116,6 +165,13 @@ export class StreamingEngine {
         return fallbackAck(ev.frame_id, `internal_error:${err instanceof Error ? err.name : "unknown"}`);
       }
     });
+  }
+
+  /** Actual successful writes, never the desired in-memory answer. */
+  presentation(chatId: string, turnId: string): { text: string; pending: boolean } {
+    const box = this.chats.get(chatId);
+    const turn = box?.turn?.turnId === turnId ? box.turn : box?.sealed.slice().reverse().find((t) => t.turnId === turnId);
+    return { text: turn?.presentedAnswer ?? "", pending: box?.health !== ChatHealth.DEGRADED && !!turn && turn.phase !== TurnPhase.SEALED };
   }
 
   snapshotHealth(verbose = false): Record<string, unknown> {
@@ -192,6 +248,7 @@ export class StreamingEngine {
       if (turn && turn.phase !== TurnPhase.SEALED) {
         if (now - turn.createdAt >= this.settings.cardTtlSec && now - turn.lastActivity >= this.settings.cardTtlSec) {
           // TTL 收口也要走 chat 串行链：不能与在途事件竞争同一张卡
+          this.closeStreamSegment(box);
           await this.serial(box, () => this.seal(box, turn, "ttl").then(() => undefined));
           continue;
         }
@@ -210,6 +267,8 @@ export class StreamingEngine {
     for (const box of this.chats.values()) {
       box.closing = true;
       this.clearTimers(box);
+      this.closeStreamSegment(box);
+      await box.chain;
       const turn = box.turn;
       if (turn && turn.phase !== TurnPhase.SEALED) {
         try {
@@ -264,7 +323,15 @@ export class StreamingEngine {
       this.log.warn(`[guard] fallback chat=${box.chatId} owner=${d.owner} detail=${d.detail ?? ""}`);
       return fallbackAck(ev.frame_id, d.detail ?? "no_active_card");
     }
-    if (d.action === Action.IGNORE) return consumedAck(ev.frame_id, d.detail);
+    if (d.action === Action.IGNORE) {
+      if (ev.event === OutboundEvent.TURN_ABORT && d.owner === "turn_abort_idempotent") {
+        this.log.info(
+          `[engine] late turn.abort ignored ts=${new Date().toISOString()} ` +
+          `chat=${box.chatId} turn=${ev.turn_id ?? "<missing>"} detail=already_sealed`,
+        );
+      }
+      return consumedAck(ev.frame_id, d.detail);
+    }
 
     switch (d.action) {
       case Action.DELIVER:
@@ -376,6 +443,106 @@ export class StreamingEngine {
     return consumedAck(ev.frame_id);
   }
 
+  private closeStreamSegment(box: ChatBox): void {
+    const segment = this.streamSegments.get(box);
+    if (!segment) return;
+    segment.closed = true;
+    segment.wake?.();
+    segment.wake = undefined;
+    this.streamSegments.delete(box);
+  }
+
+  private async flushStreamSegment(box: ChatBox, segment: StreamSegment): Promise<void> {
+    let lastStreamAt = 0;
+    while (true) {
+      if (segment.items.length === 0) {
+        if (segment.closed) return;
+        await new Promise<void>((resolve) => {
+          segment.wake = resolve;
+        });
+        continue;
+      }
+
+      const waitMs = lastStreamAt === 0
+        ? STREAM_INTERVAL_MS
+        : Math.max(0, STREAM_INTERVAL_MS - (Date.now() - lastStreamAt));
+      if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+
+      const batch = segment.items.splice(0);
+      if (batch.length === 0) continue;
+      let streamItems: PendingStreamFrame[];
+      try {
+        streamItems = await this.applyStreamBatch(box, batch);
+      } catch (err) {
+        this.log.error("[engine] stream apply failed chat=" + box.chatId + ": " + this.errorText(err));
+        for (const item of batch) item.resolve(fallbackAck(item.event.frame_id, "stream_batch_failed"));
+        continue;
+      }
+      if (streamItems.length === 0) continue;
+
+      const turn = box.turn;
+      if (!turn) {
+        for (const item of streamItems) item.resolve(fallbackAck(item.event.frame_id, "no_active_card"));
+        continue;
+      }
+      lastStreamAt = Date.now();
+      try {
+        if (turn.panelDirty) await this.flushPanel(turn);
+        else await this.streamNow(turn, "stream:answer");
+        for (const item of streamItems) item.resolve(consumedAck(item.event.frame_id));
+      } catch (err) {
+        this.degrade(box, "stream:answer", err);
+        for (const item of streamItems) {
+          item.resolve(fallbackAck(item.event.frame_id, "stream_failed:" + this.codeOf(err)));
+        }
+      }
+    }
+  }
+
+  private async applyStreamBatch(box: ChatBox, batch: PendingStreamFrame[]): Promise<PendingStreamFrame[]> {
+    const streamItems: PendingStreamFrame[] = [];
+    for (const item of batch) {
+      const event = item.event;
+      const decision = decide(box, event, this.settings);
+      if (decision.action === Action.FALLBACK) {
+        this.log.warn("[guard] fallback chat=" + box.chatId + " owner=" + decision.owner + " detail=" + (decision.detail ?? ""));
+        item.resolve(fallbackAck(event.frame_id, decision.detail ?? "no_active_card"));
+        continue;
+      }
+      if (decision.action === Action.IGNORE) {
+        item.resolve(consumedAck(event.frame_id, decision.detail));
+        continue;
+      }
+      try {
+        const turn = box.turn;
+        if (!turn || (decision.action !== Action.STREAM_ANSWER &&
+            decision.action !== Action.BUFFER_PENDING && decision.action !== Action.BUFFER_RESUME &&
+            decision.action !== Action.PANEL_EVENT)) {
+          item.resolve(await this.dispatch(box, event));
+          continue;
+        }
+        const before = turn.render.answer;
+        this.applyToRender(turn, event);
+        turn.lastActivity = this.clock();
+        if (decision.action === Action.PANEL_EVENT) turn.panelDirty = true;
+        if ((decision.action === Action.STREAM_ANSWER && turn.render.answer !== before) ||
+            decision.action === Action.PANEL_EVENT) streamItems.push(item);
+        else item.resolve(consumedAck(event.frame_id));
+      } catch (err) {
+        item.resolve(fallbackAck(event.frame_id, "internal_error:" + this.errorName(err)));
+      }
+    }
+    return streamItems;
+  }
+
+  private errorName(err: unknown): string {
+    return err instanceof Error ? err.name : "unknown";
+  }
+
+  private errorText(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   private applyToRender(turn: TurnState, ev: OutboundEnvelope): void {
     const payload = ev.payload;
     switch (ev.event) {
@@ -405,10 +572,11 @@ export class StreamingEngine {
       (seq) => this.transport.cardkitStreamElement(turn.cardId, ANSWER_ELEMENT_ID, text, seq),
       { what, reopen: (seq) => this.reopen(turn, seq), clock: this.clock },
     );
+    turn.presentedAnswer = text;
   }
 
   private async reopen(turn: TurnState, seq: number, card?: Record<string, unknown>): Promise<void> {
-    const body = card ?? renderFullCard(this.panelState(turn), this.theme);
+    const body = card ?? renderFullCard(this.panelState(turn), this.theme, this.settings.panelDefaultExpanded);
     await this.transport.cardkitReopenStreaming(turn.cardId, body, seq);
   }
 
@@ -600,14 +768,14 @@ export class StreamingEngine {
     turn.panelDirty = false;
     const state = this.panelState(turn);
     turn.render = state;
-    const trimmed = trimToBudget(state, this.theme);
+    const trimmed = trimToBudget(state, this.theme, undefined, this.settings.panelDefaultExpanded);
     if (trimmed.report.answerTruncated || trimmed.report.trimmedInterim || trimmed.report.trimmedThinkingRounds) {
       this.log.info(
         `[engine] panel trimmed chat=${turn.chatId} interim=${trimmed.report.trimmedInterim} ` +
           `rounds=${trimmed.report.trimmedThinkingRounds} answer=${trimmed.report.answerTruncated}`,
       );
     }
-    const card = renderFullCard(trimmed.state, this.theme);
+    const card = renderFullCard(trimmed.state, this.theme, this.settings.panelDefaultExpanded);
     await this.renewIfDue(turn);
     turn.seq += 1;
     await callWithSeqRecovery(
@@ -615,6 +783,7 @@ export class StreamingEngine {
       (seq) => this.transport.cardkitUpdate(turn.cardId, card, seq),
       { what: "panel:flush", reopen: (seq) => this.reopen(turn, seq, card), clock: this.clock },
     );
+    turn.presentedAnswer = trimmed.state.answer;
   }
 
   // ── 定稿 ────────────────────────────────────────────────────────────────
@@ -637,17 +806,26 @@ export class StreamingEngine {
       return consumedAck(ev.frame_id, "seal_window_open");
     }
     await this.seal(box, turn, "final");
+    if (turn.sealCloseFailed) return consumedAck(ev.frame_id, "seal_close_unconfirmed");
+    if (turn.sealFailed) return fallbackAck(ev.frame_id, "final_answer_failed");
     return consumedAck(ev.frame_id);
   }
 
   private async seal(box: ChatBox, turn: TurnState, reason: string, abort = false): Promise<void> {
     if (turn.phase === TurnPhase.SEALED) return;
+    const context = `chat=${box.chatId} turn=${turn.turnId} card=${turn.cardId.slice(0, 12)} reason=${reason}`;
+    this.log.info(`[engine] seal begin ${context} phase=${turn.phase} pausePending=${turn.pausePending}`);
     turn.pausePending = false;
     this.cancelTimer(box, "pause");
     this.cancelTimer(box, "flush");
     turn.phase = TurnPhase.SEALING;
     if (abort) turn.aborted = true;
-    const footer = { ...(turn.render.footer ?? {}), isAborted: turn.aborted, abortReason: turn.abortReason };
+    const footer = {
+      ...(turn.render.footer ?? {}),
+      ...(turn.aborted ? { durationMs: (this.clock() - turn.turnStartedAt) * 1000 } : {}),
+      isAborted: turn.aborted,
+      abortReason: turn.abortReason,
+    };
     turn.render = withFooter(turn.render, footer);
 
     // 第一步（致命）：answer 终值
@@ -656,26 +834,56 @@ export class StreamingEngine {
       try {
         await callWithSeqRecovery(
           { get seq() { return turn.seq; }, set seq(v: number) { turn.seq = v; }, streamSessionAt: turn.streamSessionAt },
-          (seq) => this.transport.cardkitStreamElement(turn.cardId, ANSWER_ELEMENT_ID, turn.render.answer, seq),
+          async (seq) => {
+            this.log.info(`[engine] seal step=answer ${context} seq=${seq} request`);
+            await this.transport.cardkitStreamElement(turn.cardId, ANSWER_ELEMENT_ID, turn.render.answer, seq);
+            this.log.info(`[engine] seal step=answer ${context} seq=${seq} result=ok`);
+          },
           { what: `finalize:answer[${reason}]`, reopen: (seq) => this.reopen(turn, seq), clock: this.clock },
         );
+        turn.presentedAnswer = turn.render.answer;
       } catch (err) {
+        this.log.error(`[engine] seal step=answer ${context} seq=${turn.seq} error=${this.errorText(err)}`);
         this.degrade(box, `seal:${reason}`, err);
         this.finishSeal(box, turn, this.clock(), true);
         return;
       }
+    } else {
+      this.log.info(`[engine] seal step=answer ${context} seq=${turn.seq} result=skipped_empty`);
     }
     this.noteSuccess(box);
-    // 第二步（装饰性）：关流式 + 页脚 + 面板收口
-    try {
+    const card = renderSealedCard(this.panelState(turn), this.theme, this.settings.panelDefaultExpanded);
+    const config = card.config as { streaming_mode?: boolean };
+    const elements = (card.body as { elements: { element_id?: string }[] }).elements;
+    this.log.info(`[engine] seal card ${context} streaming=${config.streaming_mode} ` +
+      `footer=${elements.some((e) => e.element_id === FOOTER_ELEMENT_ID)} stop=${elements.some((e) => e.element_id === STOP_BUTTON_ID)}`);
+    // 第二步：关流式 + 页脚 + 面板收口；未确认时仅重发全量关闭卡，不重开流式。
+    let confirmed = false;
+    for (let attempt = 1; attempt <= 2; attempt++) {
       turn.seq += 1;
-      await this.transport.cardkitCloseStreaming(turn.cardId, renderSealedCard(this.panelState(turn), this.theme), turn.seq);
-    } catch {
-      this.log.warn(`[engine] seal full-update skipped (non-fatal) card=${turn.cardId.slice(0, 12)}`);
+      try {
+        this.log.info(`[engine] seal step=close ${context} seq=${turn.seq} attempt=${attempt} request`);
+        await this.transport.cardkitCloseStreaming(turn.cardId, card, turn.seq);
+        this.log.info(`[engine] seal step=close ${context} seq=${turn.seq} attempt=${attempt} result=accepted`);
+        turn.seq += 1;
+        this.log.info(`[engine] seal step=verify ${context} seq=${turn.seq} attempt=${attempt} request`);
+        confirmed = await this.transport.cardkitVerifyClosed(turn.cardId, ANSWER_ELEMENT_ID, turn.render.answer, turn.seq);
+        this.log.info(`[engine] seal step=verify ${context} seq=${turn.seq} attempt=${attempt} confirmed=${confirmed}`);
+        if (confirmed) break;
+        this.log.warn(`[engine] seal close unconfirmed ${context} seq=${turn.seq} attempt=${attempt} streaming_still_open`);
+      } catch (err) {
+        this.log.warn(`[engine] seal close unconfirmed ${context} seq=${turn.seq} attempt=${attempt} error=${this.errorText(err)}`);
+      }
     }
-    this.finishSeal(box, turn, this.clock(), false);
+    turn.sealCloseFailed = !confirmed;
+    this.finishSeal(box, turn, this.clock(), !confirmed);
     if (turn.interaction) this.interactions.delete(turn.interaction.id);
-    this.log.info(`[engine] card sealed chat=${box.chatId} turn=${turn.turnId} reason=${reason}`);
+    if (!confirmed) {
+      this.log.error(`[engine] seal FAILED ${context} seq=${turn.seq} close_unconfirmed after=2 answer_delivered=true`);
+      this.emit({ type: "internal_error", chatId: box.chatId, turnId: turn.turnId, detail: "seal_close_unconfirmed" });
+      return;
+    }
+    this.log.info(`[engine] card sealed ${context} seq=${turn.seq} verified=streaming_closed`);
   }
 
   private finishSeal(box: ChatBox, turn: TurnState, now: number, failed: boolean): void {
@@ -859,6 +1067,7 @@ export class StreamingEngine {
       if (!turn || turn.phase === TurnPhase.SEALED) return;
       if (turn.phase === TurnPhase.PAUSED) {
         if (now - turn.pausedAt >= this.settings.watchdogIdleSec) {
+          this.closeStreamSegment(box);
           await this.serial(box, () => this.seal(box, turn, "pause_expired").then(() => undefined));
         } else this.armTimer(box, "watchdog", this.settings.watchdogIdleSec);
         return;
@@ -868,6 +1077,7 @@ export class StreamingEngine {
         return;
       }
       if (now - turn.lastActivity >= this.settings.watchdogIdleSec) {
+        this.closeStreamSegment(box);
         await this.serial(box, () => this.seal(box, turn, "watchdog_idle").then(() => undefined));
       } else this.armTimer(box, "watchdog", this.settings.watchdogIdleSec);
       return;

@@ -64,6 +64,11 @@ export class FakeTransport {
     this.record("cardkitCloseStreaming", { cardId, card, sequence });
   }
 
+  async cardkitVerifyClosed(cardId: string, elementId: string, content: string, sequence: number): Promise<boolean> {
+    this.record("cardkitVerifyClosed", { cardId, elementId, content, sequence });
+    return true;
+  }
+
   async cardkitReopenStreaming(cardId: string, card: unknown, sequence = 0): Promise<void> {
     this.record("cardkitReopenStreaming", { cardId, card, sequence });
   }

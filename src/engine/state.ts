@@ -41,12 +41,15 @@ export interface TurnState {
   seq: number;
   streamSessionAt: number;
   render: RenderState;
+  presentedAnswer: string;
   createdAt: number;
   turnStartedAt: number;
   lastActivity: number;
   pausedAt: number;
   sealedAt: number;
   sealFailed: boolean;
+  /** 正文已送达但关闭未确认：不得触发原生正文重复投递。 */
+  sealCloseFailed: boolean;
   panelDirty: boolean;
   pausePending: boolean;
   /** 交互（澄清/审批）当前挂起项 */
@@ -71,12 +74,14 @@ export function newTurn(chatId: string, turnId: string, now: number): TurnState 
     seq: 0,
     streamSessionAt: now,
     render: emptyState(),
+    presentedAnswer: "",
     createdAt: now,
     turnStartedAt: now,
     lastActivity: now,
     pausedAt: 0,
     sealedAt: 0,
     sealFailed: false,
+    sealCloseFailed: false,
     panelDirty: false,
     pausePending: false,
     interactionMessageId: "",

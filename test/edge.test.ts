@@ -20,14 +20,15 @@ afterEach(() => {
 });
 
 function setup() {
+  const onInbound = vi.fn(async () => undefined);
   const onInteraction = vi.fn(async (_id: string, _resolution: { choice?: string; text?: string }) => true);
   const onControl = vi.fn(async (_chatId: string, _control: string, _senderId?: string) => undefined);
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const edge = new FeishuEdge({
     appId: "test-app", appSecret: "test-secret", verificationToken: "test-token",
-    onInbound: vi.fn(async () => undefined), onInteraction, onControl, log,
+    onInbound, onInteraction, onControl, log,
   });
-  return { edge, onInteraction, onControl, log };
+  return { edge, onInbound, onInteraction, onControl, log };
 }
 
 async function startWs(edge: FeishuEdge) {
@@ -110,7 +111,7 @@ describe("FeishuEdge card.action.trigger", () => {
     { context: undefined, chat_id: "oc-chat" },
     { context: undefined, open_chat_id: "oc-chat" },
   ])("WS 控制回调解析 operator/chat_id，停止操作不阻塞 ACK：%j", async (chat) => {
-    const { edge, onControl } = setup();
+    const { edge, onControl, log } = setup();
     let finish!: () => void;
     onControl.mockImplementation(() => new Promise<undefined>((resolve) => { finish = () => resolve(undefined); }));
     const { socket, ack } = await startWs(edge);
@@ -121,6 +122,7 @@ describe("FeishuEdge card.action.trigger", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(onControl).toHaveBeenCalledTimes(1);
       expect(onControl).toHaveBeenCalledWith("oc-chat", "stop", "ou-user");
+      expect(log.info).toHaveBeenCalledWith(expect.stringContaining("control received ts="));
       expect(ack).toHaveBeenCalledTimes(1);
     } finally {
       finish?.();
@@ -170,5 +172,35 @@ describe("FeishuEdge card.action.trigger", () => {
     await vi.waitFor(() => expect(log.error).toHaveBeenCalledWith(`[edge] ${kind} failed: business failed`));
     expect(ack).toHaveBeenCalledTimes(1);
     expect(JSON.parse(Buffer.from(ack.mock.calls[0]![0].payload as Uint8Array).toString())).toEqual({ code: 200 });
+  });
+});
+
+describe("FeishuEdge inbound message IDs", () => {
+  it.each([
+    { chat_type: "group", mentions: [{ key: "bot" }], chat_id: "oc-group" },
+    { chat_type: "p2p", mentions: [], chat_id: "oc-dm" },
+  ])("保留触发消息 ID，引用父消息只作为入站上下文：$chat_id", async ({ chat_type, mentions, chat_id }) => {
+    const { edge, onInbound } = setup();
+    const onMessageEvent = (edge as unknown as {
+      onMessageEvent(data: Record<string, unknown>): Promise<void>;
+    }).onMessageEvent.bind(edge);
+
+    await onMessageEvent({
+      message: {
+        message_id: "om_trigger",
+        parent_id: "om_parent",
+        chat_id,
+        chat_type,
+        mentions,
+        content: JSON.stringify({ text: "请回答" }),
+      },
+      sender: { sender_id: { open_id: "ou-user" } },
+    });
+
+    expect(onInbound).toHaveBeenCalledWith(expect.objectContaining({
+      chat_id,
+      message_id: "om_trigger",
+      reply_to: "om_parent",
+    }));
   });
 });
