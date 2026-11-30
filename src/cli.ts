@@ -18,17 +18,74 @@ import { FeishuTransport } from "./transport/client.js";
 import { CodexRuntime, DshRuntime, HermesRuntime, type AgentRuntime, type RuntimeContext } from "./runtime/index.js";
 import { SessionRouter } from "./session/router.js";
 import { createSafeRuntimeEmit, FallbackTextAggregator } from "./runtime/fallback.js";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 
 function env(key: string, fallback = ""): string {
   return process.env[key]?.trim() || fallback;
 }
 
+export function selectDefaultRuntime(
+  wanted: string,
+  available: ReadonlySet<string>,
+  warn: (message: string) => void = (message) => console.warn(message),
+): string {
+  const selected = available.has(wanted) ? wanted : "codex";
+  if (selected !== wanted) {
+    warn(`[cli] LSP_AGENT=${wanted} is not available (missing config?) — using codex`);
+  }
+  return selected;
+}
+
+export function parsePanelDefaultExpanded(value: string | undefined): boolean {
+  return value === "1";
+}
+
+export function credentialExitCode(appId: string, appSecret: string): 0 | 2 {
+  return appId && appSecret ? 0 : 2;
+}
+
+type InterruptEnvelope = {
+  v: 2;
+  intent: "user.interrupt";
+  frame_id: string;
+  chat_id: string;
+};
+
+export async function dispatchControl(
+  control: string,
+  chatId: string,
+  senderId: string | undefined,
+  handleInbound: (envelope: InterruptEnvelope) => Promise<void>,
+  logger: Pick<Console, "info" | "error"> = console,
+): Promise<void> {
+  logger.info(
+    `[cli] control dispatch ts=${new Date().toISOString()} chat=${chatId} ` +
+    `control=${control} operator=${senderId ?? "<missing>"}`,
+  );
+  if (control !== "stop") return;
+
+  try {
+    await handleInbound({
+      v: 2,
+      intent: "user.interrupt",
+      frame_id: `ctl_${Date.now()}`,
+      chat_id: chatId,
+    });
+    logger.info(`[cli] interrupt result=success ts=${new Date().toISOString()} chat=${chatId}`);
+  } catch (err) {
+    logger.error(`[cli] interrupt result=error ts=${new Date().toISOString()} chat=${chatId}: ${String(err)}`);
+    throw err;
+  }
+}
+
 async function main(): Promise<void> {
   const appId = env("FEISHU_APP_ID");
   const appSecret = env("FEISHU_APP_SECRET");
-  if (!appId || !appSecret) {
+  const exitCode = credentialExitCode(appId, appSecret);
+  if (exitCode !== 0) {
     console.error("[cli] FEISHU_APP_ID / FEISHU_APP_SECRET are required");
-    process.exit(2);
+    process.exit(exitCode);
   }
 
   let turnSeq = 0;
@@ -64,7 +121,7 @@ async function main(): Promise<void> {
     engineRef?.presentation(chatId, turnId) ?? { text: "", pending: false });
 
   const engine = new StreamingEngine(transport, {
-    settings: { panelDefaultExpanded: env("LSP_PANEL_DEFAULT_EXPANDED", "0") === "1" },
+    settings: { panelDefaultExpanded: parsePanelDefaultExpanded(env("LSP_PANEL_DEFAULT_EXPANDED", "0")) },
     onLifecycle: (ev) => console.info(`[lifecycle] ${ev.type} ${ev.detail ?? ""}`),
   });
   engineRef = engine;
@@ -75,10 +132,7 @@ async function main(): Promise<void> {
   if (hermesUrl) runtimes.set("hermes", new HermesRuntime(makeCtx("hermes"), { url: hermesUrl }));
 
   const wanted = env("LSP_AGENT", "codex");
-  const defaultRuntime = runtimes.has(wanted) ? wanted : "codex";
-  if (defaultRuntime !== wanted) {
-    console.warn(`[cli] LSP_AGENT=${wanted} is not available (missing config?) — using codex`);
-  }
+  const defaultRuntime = selectDefaultRuntime(wanted, new Set(runtimes.keys()));
   const router = new SessionRouter({ engine, runtimes, defaultRuntime });
 
   const edge = new FeishuEdge({
@@ -91,24 +145,7 @@ async function main(): Promise<void> {
     onInbound: async (envIn) => router.handleInbound(envIn),
     onInteraction: async (requestId, resolution) => router.handleInteractionResponse(requestId, resolution),
     onControl: async (chatId, control, senderId) => {
-      console.info(
-        `[cli] control dispatch ts=${new Date().toISOString()} chat=${chatId} ` +
-        `control=${control} operator=${senderId ?? "<missing>"}`,
-      );
-      if (control === "stop") {
-        try {
-          await router.handleInbound({
-            v: 2,
-            intent: "user.interrupt",
-            frame_id: `ctl_${Date.now()}`,
-            chat_id: chatId,
-          });
-          console.info(`[cli] interrupt result=success ts=${new Date().toISOString()} chat=${chatId}`);
-        } catch (err) {
-          console.error(`[cli] interrupt result=error ts=${new Date().toISOString()} chat=${chatId}: ${String(err)}`);
-          throw err;
-        }
-      }
+      await dispatchControl(control, chatId, senderId, (envelope) => router.handleInbound(envelope));
     },
   });
 
@@ -133,7 +170,9 @@ async function main(): Promise<void> {
   console.info(`[cli] ready — default agent=${defaultRuntime}, runtimes=${[...runtimes.keys()].join(",")}`);
 }
 
-main().catch((err: unknown) => {
-  console.error("[cli] fatal:", err instanceof Error ? err.stack ?? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err: unknown) => {
+    console.error("[cli] fatal:", err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
+}
