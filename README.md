@@ -64,10 +64,10 @@ webhook 的应用使用，此时才需要公网可达的地址（本地监听需
 
 ## 真飞书验收（L3）
 
-离线全部验证（环境 → 依赖 → `tsc --noEmit` → `vitest run`）：
+离线全部验证（环境 → npm 本地缓存锁文件安装 → `tsc --noEmit` → 全量 `vitest run`）：
 
 ```bash
-npm run verify
+npm run verify  # 需要已预备的 npm 缓存；缺失时离线失败
 ```
 
 打真实端点（会往真实群发卡片，必须显式确认）：
@@ -108,6 +108,8 @@ export LSP_HERMES_URL=ws://127.0.0.1:7811   # 平台侧启用 hermes runtime
 不改。能力差异（无 token 流、无中断、无计划）由核心按声明降级，而不是报错。
 
 ## 文档
+
+- [`docs/runbooks/f2-credentials.md`](docs/runbooks/f2-credentials.md) — F2 凭证注入、真实按钮验收与离线门禁边界
 
 - [`docs/design/00-overview.md`](docs/design/00-overview.md) — 终态、范围、架构、ADR
 - [`docs/design/01-protocol.md`](docs/design/01-protocol.md) — LSEP/2 协议（对外契约）

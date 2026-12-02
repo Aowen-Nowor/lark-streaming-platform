@@ -259,7 +259,9 @@ export class FeishuEdge {
     // 立刻返回（WS / HTTP 同为 3 秒红线），异步失败只记日志，不拖延 ACK。
     void Promise.resolve()
       .then(() => this.opts.onInteraction(requestId, {
-        choice: choice ?? (option ? `option:${option}` : undefined),
+        choice: option !== undefined && (choice === undefined || choice === "select")
+          ? `option:${option}`
+          : choice,
         text: inputValue,
       }))
       .catch((err: unknown) => {

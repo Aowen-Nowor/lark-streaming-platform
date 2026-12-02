@@ -1,5 +1,5 @@
 /**
- * 竞态守卫 — 事件裁决表（02-engine §6）。
+ * 竞态守卫 — 事件裁决表（02-engine §5）。
  *
  * 纯函数：输入 chat 盒快照 + 事件 + 设置，输出 Decision（动作 + 所有者名）。
  * 每个转移恰好一个所有者；`GUARD_OWNERS` 是冻结的转移→所有者映射，
@@ -101,7 +101,7 @@ export function decide(box: ChatBox, ev: OutboundEnvelope, settings: EngineSetti
     if (turn.phase === TurnPhase.PAUSED) {
       return { action: Action.IGNORE, owner: "interaction_already_paused", detail: "already_paused" };
     }
-    if (turn.phase === TurnPhase.SEALING && !turn.pausePending) {
+    if (turn.phase !== TurnPhase.STREAMING && !(turn.phase === TurnPhase.SEALING && turn.pausePending)) {
       return { action: Action.FALLBACK, owner: "interaction_without_stream", detail: "no_active_card" };
     }
     return {
@@ -172,10 +172,13 @@ export const GUARD_OWNERS: Readonly<Record<string, string>> = Object.freeze({
   "answer.*×PAUSED": "answer_buffered_paused",
   "answer.final×PAUSED": "answer_final_paused",
   "panel.*×STREAMING": "panel_apply",
-  "panel.*×CREATING/PAUSED": "panel_buffered_creating",
+  "panel.*×CREATING": "panel_buffered_creating",
+  "panel.*×PAUSED": "panel_buffered_paused",
   "interaction.requested×STREAMING": "interaction_pause",
+  "interaction.requested×无流式卡": "interaction_without_stream",
   "interaction.requested×SEALING(窗口挂起)": "interaction_window_hit",
   "interaction.resolved×PAUSED": "interaction_resume",
   "interaction.resolved×非PAUSED": "interaction_resolve_ignored",
   "deliver×任意": "deliver_bypass",
+  "回合域帧×异id": "stale_turn_frame",
 });

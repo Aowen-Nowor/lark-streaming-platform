@@ -24,7 +24,8 @@
 ```bash
 git clone https://github.com/Aowen-Nowor/lark-streaming-platform.git
 cd lark-streaming-platform
-npm run verify        # node>=22 检查 → 依赖 → tsc --noEmit → vitest run
+npm ci --no-audit --no-fund  # 单独联网预备 npm 缓存（已有缓存可省略）
+npm run verify        # node>=22 → 离线锁文件安装 → tsc --noEmit → 全量 vitest run
 ```
 
 测试不需要真实飞书凭证：`FakeTransport` 只实现引擎消费面，不发网络请求。

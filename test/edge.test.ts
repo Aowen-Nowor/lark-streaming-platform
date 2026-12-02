@@ -5,6 +5,13 @@ import * as Lark from "@larksuiteoapi/node-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CALLBACK_PATH, FeishuEdge } from "../src/feishu/edge.js";
+import { StreamingEngine } from "../src/engine/engine.js";
+import type { FeishuTransport } from "../src/transport/client.js";
+import { SessionRouter } from "../src/session/router.js";
+import type { AgentRuntime } from "../src/runtime/types.js";
+import { dispatchControl } from "../src/cli.js";
+import { renderInitialCard, DEFAULT_THEME } from "../src/render/index.js";
+import { FakeTransport, frame as engineFrame } from "./helpers.js";
 
 // Exercise the installed SDK's real fragment merger, EventDispatcher and ACK path.
 // Only network startup and outgoing frames are replaced; no Feishu credentials/network.
@@ -19,13 +26,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function setup() {
+function setup(verificationToken: string | null = "test-token") {
   const onInbound = vi.fn(async () => undefined);
   const onInteraction = vi.fn(async (_id: string, _resolution: { choice?: string; text?: string }) => true);
   const onControl = vi.fn(async (_chatId: string, _control: string, _senderId?: string) => undefined);
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const edge = new FeishuEdge({
-    appId: "test-app", appSecret: "test-secret", verificationToken: "test-token",
+    appId: "test-app", appSecret: "test-secret", verificationToken: verificationToken ?? undefined,
     onInbound, onInteraction, onControl, log,
   });
   return { edge, onInbound, onInteraction, onControl, log };
@@ -202,5 +209,95 @@ describe("FeishuEdge inbound message IDs", () => {
       message_id: "om_trigger",
       reply_to: "om_parent",
     }));
+  });
+});
+
+function controlValue(card: unknown, id: string): Record<string, string> {
+  const elements = (card as { body: { elements: { element_id?: string; behaviors?: { type: string; value: Record<string, string> }[] }[] } }).body.elements;
+  const behavior = elements.find((el) => el.element_id === id)?.behaviors?.[0];
+  expect(behavior?.type).toBe("callback");
+  expect(behavior?.value).toBeDefined();
+  return behavior!.value;
+}
+
+describe("R2 Tier A rendered callbacks → SDK/HTTP → router → engine (offline injection)", () => {
+  it.each(["ws", "http"] as const)("%s routes real control values and dropdown ordinal 0 through the complete local chain", async (entry) => {
+    const { edge, onInteraction, onControl, log } = setup();
+    const transport = new FakeTransport();
+    const engine = new StreamingEngine(transport as unknown as FeishuTransport, {
+      settings: { clarifyWindowSec: 0, panelFlushSec: 0 }, logger: log,
+    });
+    const respondInteraction = vi.fn(async () => {});
+    const interrupt = vi.fn(async () => { await engine.submit(engineFrame("turn.abort", { reason: "user_stop" }, { chat: "oc-chat" })); });
+    const runtime = { respondInteraction, interrupt, capabilities: () => ({ interrupt: true }) } as unknown as AgentRuntime;
+    const router = new SessionRouter({ engine, runtimes: new Map([["test", runtime]]), defaultRuntime: "test", log });
+    onInteraction.mockImplementation((id, resolution) => router.handleInteractionResponse(id, resolution));
+    onControl.mockImplementation((chat, control, sender) => dispatchControl(control, chat, sender, (env) => router.handleInbound(env), log).then(() => undefined));
+    const ws = entry === "ws" ? await startWs(edge) : undefined;
+    let n = 0;
+    const send = async (action: unknown) => {
+      const body = callback({ action });
+      body.header.event_id = `rendered-${++n}`;
+      if (ws) {
+        const data = frame(Buffer.from(JSON.stringify(body)), 0, 1);
+        data.headers.find((h) => h.key === "message_id")!.value = `rendered-${n}`;
+        await ws.socket.handleEventData(data);
+        expect(ws.ack).toHaveBeenCalledTimes(n);
+      } else expect((await http(edge, body)).writeHead).toHaveBeenCalledWith(200, expect.anything());
+    };
+    try {
+      await engine.submit(engineFrame("turn.start", {}, { chat: "oc-chat" }));
+      const interaction = { id: "render-q", kind: "clarify", question: "Which?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] };
+      await engine.submit(engineFrame("interaction.requested", { interaction }, { chat: "oc-chat" }));
+      const pending = (transport.callsOf("deliverCard")[0] as { card: unknown }).card;
+      const action = { value: controlValue(pending, "interaction_select"), option: "0" };
+      await send(action);
+      await vi.waitFor(() => expect(engine.resolveInteraction("render-q")).toBeNull());
+      expect(respondInteraction).toHaveBeenCalledTimes(1);
+      expect(respondInteraction).toHaveBeenCalledWith("render-q", { choice: "option:0", text: undefined });
+      expect(engine.presentation("oc-chat", "t1").pending).toBe(true);
+      await send(action); // Duplicate after local settlement must not reach the runtime twice.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(respondInteraction).toHaveBeenCalledTimes(1);
+      await send({ value: controlValue(renderInitialCard(DEFAULT_THEME), "lsp_stop") });
+      await vi.waitFor(() => expect(engine.presentation("oc-chat", "t1").pending).toBe(false));
+      expect(interrupt).toHaveBeenCalledWith("oc-chat");
+      expect(transport.counts.cardkitCloseStreaming).toBe(1);
+      const closed = JSON.stringify(transport.callsOf("cardkitCloseStreaming")[0]);
+      expect(closed).toContain("**Stopped**");
+      expect(closed).not.toContain('"tag":"button"');
+    } finally { await engine.close(); }
+  });
+
+  it.each([
+    { id: "btn_opt_0", option: undefined, expected: "option:0" },
+    { id: "btn_opt_1", option: undefined, expected: "option:1" },
+    { id: "interaction_select", option: "0", expected: "option:0" },
+    { id: "interaction_select", option: "1", expected: "option:1" },
+    { id: "interaction_input", input_value: "typed answer", expected: "input" },
+    { id: "btn_allow", expected: "allow", approval: true },
+    { id: "btn_deny", expected: "deny", approval: true },
+  ])("rendered $id carries the correct resolution through installed SDK", async ({ id, option, input_value, expected, approval }) => {
+    const { renderInteractionPending } = await import("../src/render/clarify.js");
+    const { edge, onInteraction } = setup();
+    const { socket } = await startWs(edge);
+    const card = renderInteractionPending({ id: "rendered-q", kind: approval ? "approval" : "clarify", question: "Which?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }, DEFAULT_THEME);
+    await socket.handleEventData(frame(Buffer.from(JSON.stringify(callback({ action: {
+      value: controlValue(card, id), ...(option === undefined ? {} : { option }), ...(input_value ? { input_value } : {}),
+    } }))), 0, 1));
+    expect(onInteraction).toHaveBeenCalledWith("rendered-q", { choice: expected, text: input_value });
+  });
+
+  it("HTTP without token fails closed; trusted SDK WS dispatch does not check a fabricated header token", async () => {
+    const { edge, onInteraction } = setup(null);
+    const body = callback({ action: { value: { request_id: "trusted-ws", lsp_interaction: "allow" } } });
+    body.header.token = "not-an-http-credential";
+    expect((await http(edge, body)).writeHead).toHaveBeenCalledWith(503, expect.anything());
+    expect(onInteraction).not.toHaveBeenCalled();
+    const { socket, ack } = await startWs(edge);
+    await socket.handleEventData(frame(Buffer.from(JSON.stringify(body)), 0, 1));
+    expect(onInteraction).toHaveBeenCalledTimes(1);
+    expect(ack).toHaveBeenCalledTimes(1);
+    // This documents the SDK's trusted-connection contract, NOT a live authentication test.
   });
 });

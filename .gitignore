@@ -7,6 +7,8 @@ coverage/
 # 环境
 .env
 .env.local
+# F2 外部注入文件（不是 .env 前缀）
+l3.env
 .env.*
 
 # 工具
