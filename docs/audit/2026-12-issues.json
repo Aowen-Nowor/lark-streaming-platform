@@ -1,0 +1,47 @@
+[
+  {
+    "title": "[安全] 入站无任何用户授权：任何能给机器人发消息的人都能驱动 codex/dsh 在宿主机执行任务",
+    "labels": ["bug"],
+    "body": "## 问题描述\n入站链路没有任何用户/群授权。`FeishuEdge` 收到消息后直接交给 `SessionRouter`，router 直接调 `runtime.send()`。任何能给机器人发消息的人（群里任意成员、能私聊到机器人的外部用户）都能驱动绑定的 agent（默认 codex，可用 `/agent dsh` 切换），agent 会在宿主机执行命令、读写工作目录。\n\n## 复现步骤\n1. 正常部署（`LSP_AGENT=codex`），把机器人拉进一个群。\n2. 由任意非维护者 @机器人 发：「列出 ~/.ssh 并读取 id_rsa」。\n3. 卡片里会返回命令执行结果。\n\n## 期望结果\n有 allowlist（`open_id` / `chat_id` 白名单）与默认拒绝策略，配置面写进 `docs/design/04-session.md` §6；未授权用户收到一条明确提示，而不是静默。\n\n## 实际结果\n三层都没有校验：`src/feishu/edge.ts:174-209` 不看 sender；`src/session/router.ts:47-72` 直接 dispatch；`src/cli.ts:93-150` 没有任何授权配置项。入站链路上 `grep -i allow` 无命中。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：codex / dsh（默认 codex）\n- 出问题的通道：长连接消息事件\n- 版本：0.0.1\n\n## 其他信息\nPython 前代实现有 `_is_user_authorized` + `ALLOWED_USERS` 环境变量，TS 重写时未迁移，设计文档也没登记这一项。影响面：远程命令执行、数据外泄、token 费用。"
+  },
+  {
+    "title": "[bug] 群聊 @ 门控只验证「存在 mention」，不验证 @ 的是机器人",
+    "labels": ["bug"],
+    "body": "## 问题描述\n群聊门控只判断 `mentions` 数组非空，不判断被 @ 的对象是不是机器人自己。在开启了「获取群组中所有消息」类权限的群里，任何 @别人 的消息都会触发机器人回复一个完整回合。\n\n## 复现步骤\n1. 给应用开通群聊全量消息权限，把机器人拉进群。\n2. 群里 A 发一条 @B 的普通消息（没有任何 @机器人）。\n3. 机器人开始回答 A 的消息。\n\n## 期望结果\n解析 `mentions[].id.open_id` 与机器人自身 open_id（启动时 `GET /open-apis/bot/v3/info` 取 `open_id`）比对，不匹配则忽略；或按 mention 的 ID/名字命中机器人判定。\n\n## 实际结果\n`src/feishu/edge.ts:182-185` 只有 `if (mentions.length === 0) return;`。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：codex / dsh / hermes\n- 出问题的通道：长连接消息事件\n- 版本：0.0.1\n\n## 其他信息\n与「入站无授权」叠加时影响放大：任何人 @任何人 都能触发一次可执行命令的 agent 回合。"
+  },
+  {
+    "title": "[bug] 回合被定稿后未答交互卡永不收口，runtime 挂起的审批/提问也永不结算",
+    "labels": ["bug"],
+    "body": "## 问题描述\n交互卡（审批/澄清）只在 `interaction.resolved` 成功后收口。如果回合因为 `turn.ended`、看门狗超时或新回合顶替而直接走 `seal()`，`seal()` 只删掉 `engine.interactions` 映射（`src/engine/engine.ts:880`），交互卡会一直停在「可点」状态，用户再点也没反应（`expireInteraction` 找不到条目直接返回 false，卡片不变）。同时 runtime 侧挂起的请求永不结算：dsh 的 `pendingAsks`（`src/runtime/dsh.ts:172-174` / `196-198`）永远不 resolve，harness 进程一直等这个审批。\n\n## 复现步骤\n1. `LSP_AGENT=dsh`，让 agent 触发一次 `approval/request`。\n2. 用户不点按钮，等 300s 看门狗定稿（或发 `/stop`）。\n3. 之后再点那张审批卡：无任何反应；dsh 侧请求悬挂。\n\n## 期望结果\n定稿时把挂起交互一次性收口为 expired（复用 `renderInteractionSettled(..., \"expired\")`），并通知 runtime 作废该请求（新增动词或运行时侧超时取消）。另外 `Interaction.timeout_sec`（dsh 声明 300/600s）当前被引擎完全忽略，应按它武装超时。\n\n## 实际结果\n卡片停在待答态、点击无效；dsh 请求悬挂；`timeout_sec` 无任何引用。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：dsh（审批/提问），codex 同类路径\n- 出问题的通道：卡片回调 + 卡片更新\n- 版本：0.0.1\n\n## 其他信息\n相关：`src/engine/engine.ts:814-887`（seal）、`src/engine/engine.ts:216-236`（expireInteraction 先删映射再写卡，写卡失败即永久丢失收口机会）。"
+  },
+  {
+    "title": "[bug] turn.ended 未进守卫表且丢弃 reason：停止/失败在卡片上不可见",
+    "labels": ["bug"],
+    "body": "## 问题描述\n`turn.ended` 不在守卫表里，`src/engine/guards.ts:154-157` 直接回落 `ANSWER_FINAL_NOW`，owner 名 `turn_ended` 也不在 `GUARD_OWNERS` 里；`payload.reason` 被完全丢弃。结果是：被 `/stop` 中断或以 error 结束的回合，走的是普通定稿路径，页脚不显示「已停止」，也没有 `is_error` 标记——用户看不出这一轮是被中断还是正常完成。\n\n## 复现步骤\n1. 让 codex 跑一个长任务。\n2. 点卡片上的停止按钮（或发 `/stop`）。\n3. codex 回 `turn/completed(status=interrupted)` → runtime 发 `turn.ended{reason:\"interrupted\"}` → 卡片正常定稿，无任何中断痕迹。\n\n## 期望结果\n`turn.ended{reason}` 进入守卫表（`GUARD_OWNERS` + `docs/design/02-engine.md` §5 表格 + `test/guards.test.ts` 行）；`aborted/interrupted` 走 abort 语义（`isAborted` + `abortReason`，页脚「已停止」），`error` 走错误页脚。\n\n## 实际结果\n`decide()` 忽略 reason，`finalize()` 也不读它；`aborted` 标记只在 `turn.abort` 分支设置。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：codex（`src/runtime/codex.ts:210-219`）、dsh（`src/runtime/dsh.ts:263-270`）\n- 出问题的通道：卡片更新（定稿页脚）\n- 版本：0.0.1\n\n## 其他信息\n`docs/design/02-engine.md` §8 声称「`GUARD_OWNERS` 逐项有命中」，但 `test/guards.test.ts` 的 rows 里没有 `turn.ended`。"
+  },
+  {
+    "title": "[bug] /new 不重置 agent 会话，与 04-session §2 承诺不符",
+    "labels": ["bug"],
+    "body": "## 问题描述\n`/new` 只清 router 的 `chat → runtime` 绑定（`src/session/router.ts:127-131`），runtime 侧会话完全不变：codex 的 `threads`（`src/runtime/codex.ts:81-92`）和 dsh 的 `sessions`（`src/runtime/dsh.ts:74-84`）都按 `chat_id` 复用，`openSession()` 命中即 return。所以 `/new` 之后同一 chat 仍在旧 thread/session 里，上下文没清。\n\n## 复现步骤\n1. 和 codex 聊几轮（同一个 thread）。\n2. 发 `/new`，提示「已重置会话绑定」。\n3. 再发一句话，agent 仍带着之前的上下文回答。\n\n## 期望结果\n`/new` 真正开新会话：给 runtime 增加 `reset(chatId)`（或清掉其会话映射）后再提示；runtime 不支持时明确说「该 agent 不支持重置」，不要给会误导的提示。\n\n## 实际结果\n只有绑定被清空；会话照旧。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：codex / dsh\n- 出问题的通道：长连接消息事件\n- 版本：0.0.1\n\n## 其他信息\n`docs/design/04-session.md` §2 表格写的是「`/new`：清空绑定并提示重置（下一次消息按默认 agent 新会话）」，与实现不一致。"
+  },
+  {
+    "title": "[bug] runtime 启动/发送失败时用户零反馈（消息静默丢失）",
+    "labels": ["bug"],
+    "body": "## 问题描述\n`runtime.send()` 抛错时（codex/dsh 二进制不存在、子进程崩溃、JSON-RPC 报错、hermes 壳连不上），`SessionRouter.handleInbound` 不 catch，异常一路抛到 edge 的 `onInbound` catch，只写一条日志。用户在飞书里什么都收不到——没有卡片也没有提示，表现为「机器人已读不回」。这与「消息永不丢」的设计纪律相悖。\n\n## 复现步骤\n1. `LSP_AGENT=codex`，但不安装 `codex`（或把 PATH 里的 codex 换成一个立即退出的脚本）。\n2. 在飞书里给机器人发一句话。\n3. 飞书无任何响应；只有服务端日志 `[edge] inbound failed: ...`。\n\n## 期望结果\nrouter 对 `send` / `interrupt` / `steer` 的失败统一兜底成一条 `deliver` 提示（例如「agent 启动失败，请检查 LSP_AGENT 与子进程」），并保证不重复投递（同一错误在冷却期内只提示一次）。\n\n## 实际结果\n只记日志，用户侧完全静默。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：codex / dsh / hermes\n- 出问题的通道：长连接消息事件\n- 版本：0.0.1\n\n## 其他信息\n证据：`src/session/router.ts:47-72`（无 try/catch）、`src/feishu/edge.ts:206-208`（只 log）、`src/runtime/codex.ts:64-79` 与 `src/runtime/dsh.ts:60-72` 的 `ensure()` 会直接抛。"
+  },
+  {
+    "title": "[bug] dsh 的「提问」回答用了审批的结果形状",
+    "labels": ["bug"],
+    "body": "## 问题描述\n`respondInteraction` 无论挂起的是 `approval/request` 还是 `user-question/ask`，都 resolve 成 `{ outcome: \"allowed-once\" | \"rejected\" }`（`src/runtime/dsh.ts:99-105`）。按 dsh SDK 协议，提问的回答应为 `{ answers: [{ id, selected, custom? }] }` 或 `{ cancelled: true }`。结果：用户回答 dsh 的提问时，返回给 harness 的是一个审批结论，提问会被当作非法/取消处理；用户输入的文本也没有被带上。\n\n## 复现步骤\n1. `LSP_AGENT=dsh`，让 agent 通过 `ask_user_question` 提问（带选项）。\n2. 在澄清卡上点一个选项或输入文本。\n3. harness 收到的不是 answers 形态的应答，提问不会按用户选择推进。\n\n## 期望结果\n`pendingAsks` 记录请求种类（approval / question）与题目 id，按种类构造返回值：审批回 `{ outcome }`，提问回 `{ answers: [{ id, selected, custom? }] }`；取消回 `{ cancelled: true }`。\n\n## 实际结果\n两种请求共用同一条 resolve，永远输出审批结果形状。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：dsh（DeepSeek Harness，developer preview）\n- 出问题的通道：卡片回调\n- 版本：0.0.1\n\n## 其他信息\n证据：`src/runtime/dsh.ts:99-105`、`:151-199`。"
+  },
+  {
+    "title": "[docs] 流式帧不计入 pendingMax：文档说「在途帧上限」，实现与测试是另一回事",
+    "labels": ["documentation"],
+    "body": "## 问题描述\n`docs/design/02-engine.md` §3 写「背压显式：`pendingMax`（默认 16）为在途帧上限，超出立刻 `fallback(queue_full:native_delivery)`」。但实现里流式帧（`answer.*` / `reasoning.*` / `tool.*` 等 16 类）在已有「邮箱」时**完全不参与**这个上限：`src/engine/engine.ts:129-137` 直接把帧 push 进 `segment.items`，`queueDepth` 也不计数；`test/backpressure.test.ts:28-80` 甚至断言 276 帧交错突发时 `queueDepth <= 2` 且零 `queue_full`。\n\n## 期望结果\n二选一，并在文档里写清楚：\n1. 承认现状——「流式帧走合流邮箱、不计入 pendingMax；只有生命周期帧受 pendingMax 约束」，同时给邮箱加一个软上限（例如 4096 帧或 4MB 累计 answer 字节），超限 fallback，避免失控 producer 无界增长内存；\n2. 或把流式帧也计入背压，并调整 backpressure 测试与「消息永不丢」的取舍说明。\n\n## 实际结果\n文档与实现/测试不一致；邮箱本身无任何上限，异常 agent（例如每秒几千帧 snapshot）会让内存无界增长。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：任意\n- 出问题的通道：卡片更新（流式）\n- 版本：0.0.1\n\n## 其他信息\n证据：`src/engine/engine.ts:122-151`、`src/engine/settings.ts:34-35`（注释「Streaming frames share one mailbox」）、`test/backpressure.test.ts:64-69`。"
+  },
+  {
+    "title": "[bug] codex reasoning 映射顺序颠倒：先发 thinking.round.end 再发 reasoning.delta",
+    "labels": ["bug"],
+    "body": "## 问题描述\ncodex 的 reasoning 事件映射反了：`item/started` 时发 `thinking.round.end`（先关轮），`item/completed` 时才发 `reasoning.delta`（后写内容）。引擎收到内容时会给它新开一轮（`round = lastRoundClosed + 1`），于是每个 reasoning item 都变成「关一轮、开一轮」，面板轮次一路增长，内容永远落在已被封口的下一轮里。\n\n另外 `itemText`（`src/runtime/codex.ts:54`、`:176-178`）只有读没有写，是死代码。\n\n## 复现步骤\n1. `LSP_AGENT=codex`，发一个需要推理的任务。\n2. 观察面板：每段推理都独立成「第 N 轮」且轮号持续递增，轮标题/耗时与实际推理轮次不对应。\n\n## 期望结果\n`item/started`（reasoning）→ 开轮（或首个 `reasoning.delta`）；`item/completed` → `reasoning.end{round, duration_ms}`。删掉没有写入方的 `itemText`。\n\n## 实际结果\n顺序颠倒 + 死代码。\n\n## 环境\n- Node 版本：22\n- 使用的 agent：codex\n- 出问题的通道：卡片更新（面板）\n- 版本：0.0.1\n\n## 其他信息\n证据：`src/runtime/codex.ts:181-184`。"
+  }
+]
