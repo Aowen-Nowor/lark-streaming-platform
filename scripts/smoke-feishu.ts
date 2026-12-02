@@ -1,11 +1,9 @@
 /**
  * 真飞书冒烟（L3）— 用真实凭证打真实端点，逐项 PASS / FAIL。
  *
- * 只覆盖「传输 + 渲染」这条最危险的链路（R1 的范围）：建卡 → 发表 →
- * 打字机 → 全量更新 → 关流式定稿 → 原生文本兜底。引擎语义（状态机 /
- * 竞态守卫 / 交互）由假传输的单测覆盖，这里验证的是**真实端点真的这么
- * 表现**——200850 / 300317 / 200937 / 27000 字节预算这些怪癖只有在真环境
- * 才能确认。
+ * 通过真实引擎与传输验证：建卡 → 发表 → 三帧打字机 → 面板全量更新 →
+ * answer.final → engine.seal()（终值 / 关闭 / 300309 探测与未确认重试）。
+ * 另保留原生文本兜底与可选 reply 锚定验证。
  *
  * 用法：
  *   export FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=xxx FEISHU_CHAT_ID=oc_xxx
@@ -17,9 +15,11 @@
  *   LSP_SMOKE_INTERVAL_MS=600             # 流式帧间隔（下限 450，防卡级频控）
  */
 
-import { ANSWER_ELEMENT_ID } from "../src/render/elements.js";
-import { emptyState, type FooterStats, type RenderState } from "../src/render/state.js";
-import { renderFullCard, renderInitialCard, renderSealedCard } from "../src/render/streaming.js";
+import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { StreamingEngine } from "../src/engine/engine.js";
+import type { Ack, OutboundEventName } from "../src/protocol/types.js";
+import { renderInitialCard } from "../src/render/streaming.js";
 import { DEFAULT_THEME } from "../src/render/theme.js";
 import { FeishuTransport } from "../src/transport/client.js";
 
@@ -27,14 +27,6 @@ interface Step {
   name: string;
   ok: boolean;
   detail: string;
-}
-
-const steps: Step[] = [];
-
-function record(name: string, ok: boolean, detail = ""): void {
-  steps.push({ name, ok, detail });
-  const mark = ok ? "PASS" : "FAIL";
-  console.log(`[${mark}] ${name}${detail ? ` — ${detail}` : ""}`);
 }
 
 function fatal(message: string): never {
@@ -48,19 +40,105 @@ function env(name: string): string {
   return (process.env[name] ?? "").trim();
 }
 
-function stateWith(answer: string, footer?: FooterStats): RenderState {
-  const base = emptyState();
-  const state: RenderState = {
-    ...base,
-    answer,
-    panelTitle: "L3 smoke",
-    panelRows: [
-      { kind: "tool", toolName: "terminal", toolDetail: "ls -la", pending: false, durationMs: 1234 },
-      { kind: "thinking", text: "检查一下目录结构", roundIndex: 1, roundFinalized: true },
-      { kind: "plan", planSteps: [{ id: "1", title: "读取仓库", status: "done" }] },
-    ],
+/** 可注入真实/测试传输；导入模块不会发卡。 */
+export async function runSmoke(
+  transport: FeishuTransport,
+  chatId: string,
+  intervalMs: number,
+  anchor = "",
+): Promise<Step[]> {
+  const steps: Step[] = [];
+  const record = (name: string, ok: boolean, detail = ""): void => {
+    steps.push({ name, ok, detail });
+    console.log(`[${ok ? "PASS" : "FAIL"}] ${name}${detail ? ` — ${detail}` : ""}`);
   };
-  return footer ? { ...state, footer } : state;
+  // 关闭澄清窗口：answer.final 的 Ack 必须等到 seal 的关闭探测/重试结束。
+  const engine = new StreamingEngine(transport, { settings: { clarifyWindowSec: 0 } });
+  const turnId = `l3-smoke-${randomUUID()}`;
+  let frame = 0;
+  const submit = (event: OutboundEventName, payload: Record<string, unknown> = {}): Promise<Ack> =>
+    engine.submit({ v: 2, event, frame_id: `${turnId}-${++frame}`, chat_id: chatId, turn_id: turnId, payload });
+  const requireConsumed = (ack: Ack): void => {
+    // consumed + seal_close_unconfirmed 表示答案已送达，但不能声称定稿成功。
+    if (ack.verdict !== "consumed" || ack.detail) {
+      throw new Error(`${ack.verdict}: ${ack.detail ?? "unexpected_ack"}`);
+    }
+  };
+  const step = async (name: string, action: () => Promise<string>): Promise<boolean> => {
+    try {
+      record(name, true, await action());
+      return true;
+    } catch (err) {
+      record(name, false, FeishuTransport.describe(err));
+      return false;
+    }
+  };
+
+  try {
+    // 1–2. 由引擎建回合、建卡并发表；不另建一张脱离引擎状态的卡。
+    const created = await step("turn.start(create + send)", async () => {
+      const ack = await submit("turn.start", { title: "L3 smoke" });
+      requireConsumed(ack);
+      if (!ack.message_id) throw new Error("turn.start: missing message_id");
+      return `message_id=${ack.message_id}`;
+    });
+    if (!created) return steps;
+
+    // 3. 每帧等待 Ack，确保三帧各自写出；序号与额外节流由引擎维护。
+    const chunks = ["真飞书冒烟：", "打字机通道逐帧写入，", "这一行是第三帧。"];
+    let streamed = "";
+    for (const [i, chunk] of chunks.entries()) {
+      streamed += chunk;
+      await step(`stream_element #${i + 1}`, async () => {
+        requireConsumed(await submit("answer.delta", { delta: chunk }));
+        return `${Buffer.byteLength(streamed)}B`;
+      });
+      if (i < chunks.length - 1) await sleep(intervalMs);
+    }
+
+    // 4. 同批喂面板与 usage，触发引擎的 full update，保留正文与页脚统计。
+    await step("cardkit_update(full)", async () => {
+      await sleep(intervalMs);
+      const acks = await Promise.all([
+        submit("tool.end", { tool: "terminal", output_preview: "ls -la", duration_ms: 1234 }),
+        submit("thinking.delta", { text: "检查一下目录结构" }),
+        submit("thinking.round.end", { round: 1 }),
+        submit("plan.updated", { steps: [{ id: "1", title: "读取仓库", status: "done" }] }),
+        submit("usage", { input_tokens: 120, output_tokens: 64 }),
+      ]);
+      for (const ack of acks) requireConsumed(ack);
+      return "engine panel + answer + usage";
+    });
+
+    // 5. 唯一定稿入口；seal 内部执行终值、关闭、300309 探测与未确认重试。
+    await step("close_streaming(sealed)", async () => {
+      await sleep(intervalMs);
+      requireConsumed(await submit("answer.final", { text: `${streamed}\n\n定稿。`, model: "l3-smoke" }));
+      return "engine.seal verified=streaming_closed";
+    });
+  } finally {
+    await engine.close();
+  }
+
+  // 6. 原生文本（降级红线最后一跳）
+  await step("send_text(fallback)", async () => {
+    const textId = await transport.sendText(chatId, "真飞书冒烟：原生文本兜底通道（降级时用户最终看到的就是它）。");
+    if (!textId) throw new Error("send_text: missing message_id");
+    return `message_id=${textId}`;
+  });
+
+  // 7. 可选 reply 锚定仍直接调用传输，避免引擎的死锚点降级掩盖验证失败。
+  if (anchor) {
+    await step("reply_card(anchor)", async () => {
+      const replyCard = await transport.cardkitCreate(renderInitialCard(DEFAULT_THEME));
+      const replyId = await transport.replyCardById(anchor, replyCard);
+      if (!replyId) throw new Error("reply_card: missing message_id");
+      return `message_id=${replyId}`;
+    });
+  } else {
+    record("reply_card(anchor)", true, "skipped（未设 FEISHU_ANCHOR_MESSAGE_ID）");
+  }
+  return steps;
 }
 
 async function main(): Promise<void> {
@@ -73,7 +151,8 @@ async function main(): Promise<void> {
   if (!appId || !appSecret) fatal("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET");
   if (!chatId) fatal("缺少 FEISHU_CHAT_ID（机器人必须在群里）");
 
-  const intervalMs = Math.max(450, Number(env("LSP_SMOKE_INTERVAL_MS") || 600));
+  const configuredInterval = Number(env("LSP_SMOKE_INTERVAL_MS") || 600);
+  const intervalMs = Number.isFinite(configuredInterval) ? Math.max(450, configuredInterval) : 600;
   const transport = new FeishuTransport({
     appId,
     appSecret,
@@ -81,93 +160,8 @@ async function main(): Promise<void> {
   });
   console.log(`→ app=${appId.slice(0, 8)}… chat=${chatId} 帧间隔=${intervalMs}ms\n`);
 
-  // 1. 建卡
   const started = Date.now();
-  let cardId = "";
-  try {
-    cardId = await transport.cardkitCreate(renderInitialCard(DEFAULT_THEME));
-    record("cardkit_create", Boolean(cardId), `card_id=${cardId}`);
-  } catch (err) {
-    record("cardkit_create", false, FeishuTransport.describe(err));
-    process.exit(1);
-  }
-
-  // 2. 发表到群
-  let messageId = "";
-  try {
-    messageId = await transport.sendCardByIdToChat(chatId, cardId);
-    record("send_card_to_chat", Boolean(messageId), `message_id=${messageId}`);
-  } catch (err) {
-    record("send_card_to_chat", false, FeishuTransport.describe(err));
-    process.exit(1);
-  }
-
-  // 3. 打字机（三帧；间隔守住卡级频控）
-  let seq = 0;
-  const chunks = ["真飞书冒烟：", "打字机通道逐帧写入，", "这一行是第三帧。"];
-  let streamed = "";
-  for (const [i, chunk] of chunks.entries()) {
-    streamed += chunk;
-    seq += 1;
-    try {
-      await transport.cardkitStreamElement(cardId, ANSWER_ELEMENT_ID, streamed, seq);
-      record(`stream_element #${i + 1}`, true, `${Buffer.byteLength(streamed)}B seq=${seq}`);
-    } catch (err) {
-      record(`stream_element #${i + 1}`, false, FeishuTransport.describe(err));
-    }
-    if (i < chunks.length - 1) await sleep(intervalMs);
-  }
-
-  // 4. 全量更新（面板 + 正文）
-  try {
-    await sleep(intervalMs);
-    seq += 1;
-    const full = renderFullCard(stateWith(streamed), DEFAULT_THEME);
-    await transport.cardkitUpdate(cardId, full, seq);
-    record("cardkit_update(full)", true, `${transport.cardBytes(full)}B seq=${seq}`);
-  } catch (err) {
-    record("cardkit_update(full)", false, FeishuTransport.describe(err));
-  }
-
-  // 5. 定稿全量写回（关流式 + 页脚）
-  try {
-    await sleep(intervalMs);
-    seq += 1;
-    const footer: FooterStats = {
-      durationMs: Date.now() - started,
-      model: "l3-smoke",
-      contextUsed: 1024,
-      contextMax: 200_000,
-      usage: { inputTokens: 120, outputTokens: 64 },
-    };
-    const sealed = renderSealedCard(stateWith(`${streamed}\n\n定稿。`, footer), DEFAULT_THEME);
-    await transport.cardkitCloseStreaming(cardId, sealed, seq);
-    record("close_streaming(sealed)", true, `${transport.cardBytes(sealed)}B seq=${seq}`);
-  } catch (err) {
-    record("close_streaming(sealed)", false, FeishuTransport.describe(err));
-  }
-
-  // 6. 原生文本（降级红线最后一跳）
-  try {
-    const textId = await transport.sendText(chatId, "真飞书冒烟：原生文本兜底通道（降级时用户最终看到的就是它）。");
-    record("send_text(fallback)", Boolean(textId), `message_id=${textId}`);
-  } catch (err) {
-    record("send_text(fallback)", false, FeishuTransport.describe(err));
-  }
-
-  // 7. 可选：reply 锚定
-  const anchor = env("FEISHU_ANCHOR_MESSAGE_ID");
-  if (anchor) {
-    try {
-      const replyCard = await transport.cardkitCreate(renderInitialCard(DEFAULT_THEME));
-      const replyId = await transport.replyCardById(anchor, replyCard);
-      record("reply_card(anchor)", Boolean(replyId), `message_id=${replyId}`);
-    } catch (err) {
-      record("reply_card(anchor)", false, FeishuTransport.describe(err));
-    }
-  } else {
-    record("reply_card(anchor)", true, "skipped（未设 FEISHU_ANCHOR_MESSAGE_ID）");
-  }
+  const steps = await runSmoke(transport, chatId, intervalMs, env("FEISHU_ANCHOR_MESSAGE_ID"));
 
   // 汇总
   const failed = steps.filter((s) => !s.ok);
@@ -183,6 +177,8 @@ async function main(): Promise<void> {
   }
 }
 
-void main().catch((err: unknown) => {
-  fatal(err instanceof Error ? err.stack ?? err.message : String(err));
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main().catch((err: unknown) => {
+    fatal(err instanceof Error ? err.stack ?? err.message : String(err));
+  });
+}
