@@ -234,3 +234,57 @@ describe("seq 自愈", () => {
     expect(isSeqConflict(new Error("x"))).toBe(false);
   });
 });
+
+describe("R2 CardKit wire and local rejection boundary", () => {
+  it.each(["cardkitCreate", "cardkitUpdate", "cardkitCloseStreaming", "cardkitReopenStreaming"] as const)(
+    "%s rejects oversized UTF-8 card before token or API IO", async (method) => {
+      const fetcher = vi.fn<typeof fetch>();
+      const transport = new FeishuTransport({ appId: "app", appSecret: "secret" }, { fetch: fetcher, logger: { info: () => {} } });
+      const card = { text: "中".repeat(10_000) };
+      const op = method === "cardkitCreate" ? transport.cardkitCreate(card) : transport[method]("card", card, 7);
+      await expect(op).rejects.toMatchObject({ name: "CardSizeExceeded", limitBytes: 27_000 });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(transport.counts).toEqual({});
+    },
+  );
+
+  it("close/reopen serialize complete render cards, and streaming writes keep element/sequence on wire", async () => {
+    const { renderFullCard, renderSealedCard, DEFAULT_THEME } = await import("../src/render/index.js");
+    const calls: { path: string; method: string | undefined; body: Record<string, unknown> }[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path.includes("tenant_access_token")) return Response.json({ code: 0, tenant_access_token: "offline-token", expire: 7200 });
+      calls.push({ path, method: init?.method, body: JSON.parse(String(init?.body)) });
+      return Response.json({ code: 0, data: {} });
+    });
+    const transport = new FeishuTransport({ appId: "app", appSecret: "secret" }, { fetch: fetcher, logger: { info: () => {} } });
+    const state = { answer: "final 中", panelTitle: "panel", panelRows: [], footer: { isAborted: true } };
+    const sealed = renderSealedCard(state, DEFAULT_THEME);
+    const open = renderFullCard(state, DEFAULT_THEME);
+    await transport.cardkitStreamElement("card", "answer", state.answer, 7);
+    await transport.cardkitCloseStreaming("card", sealed, 8);
+    await transport.cardkitReopenStreaming("card", open, 9);
+    expect(calls).toEqual([
+      { path: "/open-apis/cardkit/v1/cards/card/elements/answer/content", method: "PUT", body: { content: state.answer, sequence: 7 } },
+      ...[sealed, open].map((card, i) => ({ path: "/open-apis/cardkit/v1/cards/card", method: "PUT", body: { card: { type: "card_json", data: JSON.stringify(card) }, sequence: 8 + i } })),
+    ]);
+    expect(JSON.parse((calls[1]!.body.card as { data: string }).data).config.streaming_mode).toBe(false);
+    expect(JSON.parse((calls[2]!.body.card as { data: string }).data).config.streaming_mode).toBe(true);
+  });
+
+  it.each([CODE.ELEMENT_NOT_FOUND, CODE.ELEMENT_NOT_FOUND_ALT, CODE.SCHEMA_ERROR])(
+    "element persistence race %s retries the same payload three times, then fails", async (code) => {
+      const delay = vi.fn(noSleep);
+      const writes: unknown[] = [];
+      const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+        if (String(url).includes("tenant_access_token")) return Response.json({ code: 0, tenant_access_token: "offline-token", expire: 7200 });
+        writes.push(JSON.parse(String(init?.body)));
+        return Response.json({ code, msg: "not find elementID: answer" });
+      });
+      const transport = new FeishuTransport({ appId: "app", appSecret: "secret" }, { fetch: fetcher, retry: { delay } });
+      await expect(transport.cardkitStreamElement("card", "answer", "text", 4)).rejects.toMatchObject({ code });
+      expect(writes).toEqual(Array(4).fill({ content: "text", sequence: 4 }));
+      expect(delay.mock.calls).toEqual([[200], [200], [200]]);
+    },
+  );
+});

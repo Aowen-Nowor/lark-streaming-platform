@@ -146,3 +146,11 @@ interface Interaction {
    老版 `card.action.trigger_v1` / message card return 仍只能走 HTTP。
    长连接回调同样须在 3 秒内处理；每个应用最多 50 条长连接。
 4. **消息可能重推** → 按 `message_id` 去重（TTL 10 分钟，上限 4096 条）。
+
+### R2 · 交互选项归一
+
+Card 2.0 的选项按钮已携带 `lsp_interaction=option:<序号>`；下拉控件携带
+`lsp_interaction=select`，选择序号单独位于 `action.option`。Edge 必须把后一种
+归一成同一 `choice=option:<序号>`（包括序号 `0`），不能把字面量 `select` 交给
+runtime。测试应从渲染产物提取 callback value，再经过实际 SDK dispatcher / Edge；
+这只能证明本地协议衔接，不代表真实客户端已经点击成功。

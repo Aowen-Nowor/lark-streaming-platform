@@ -45,7 +45,7 @@ OK ──任意卡片 API 失败──▶ DEGRADED ──冷却期满──▶ R
    消费者协程）。建卡窗口（0.5~1s 网络挂起）内的帧排队等待，不会触发第二次建卡
    ——这就是「一轮三卡」事故的结构性根治。
 2. **跨 chat 完全并行**：不同 chat 的链互不阻塞。
-3. **背压显式**：`pendingMax`（默认 64）为在途帧上限，超出立刻
+3. **背压显式**：`pendingMax`（默认 16）为在途帧上限，超出立刻
    `fallback(queue_full:native_delivery)`。背压就是另一种降级。
 4. **定时器回调不直接改状态**：只做「武装/让位/入队」，权威复查在串行链内。
 
@@ -79,6 +79,7 @@ OK ──任意卡片 API 失败──▶ DEGRADED ──冷却期满──▶ R
 | `panel.*` × STREAMING | 面板变更 + 合并窗口 |
 | `interaction.requested` × STREAMING | PAUSED |
 | `interaction.requested` × SEALING(窗口挂起) | PAUSED（窗口命中） |
+| `interaction.requested` × IDLE / CREATING / SEALED / SEALING(窗口关闭) | fallback；不可复活终态卡 |
 | `interaction.resolved` × PAUSED | 续流 |
 | `interaction.resolved` × 非 PAUSED | 忽略（幂等） |
 | `deliver` × 任意 | 旁路静态卡 |
@@ -98,3 +99,22 @@ queue_depth、degrade_count、answer_bytes、panel_rows）。默认不外泄 cha
 
 `engine.close()`：先对活跃卡逐张定稿（`seal_all_on_shutdown`），再清空 chat 表。
 定稿失败不影响退出——帧已经 fallback 给接入方，消息不丢。
+
+## 8. 离线边界验收（R2）
+
+`npm run verify` 是不依赖真实凭证的门禁：锁文件依赖只从本地 npm 缓存安装，
+类型检查后运行全部 `test/**/*.test.ts`（含守卫矩阵、reply 锚点与 Tier A 交互）。
+缓存缺失应明确失败，不得退回联网安装；首次依赖预备是独立步骤。
+
+- 守卫矩阵独立列出本节表的 action / owner，覆盖所有状态、澄清窗口和迟到帧。
+  `GUARD_OWNERS` 逐项有命中，CREATING 与 PAUSED 的 panel owner 分列。
+- reply 锚点离线回归必须断言：正常仅 reply、确定性失效后才直发、结果未知不换
+  通道；同一首卡后续流式和定稿不重复发消息。
+- Tier A 指本仓库的基本澄清与停止链路：final 窗口命中、PAUSED 零 API 缓冲、
+  resume / 重复 resolve、停止定稿和终态控件清除。必须使用实际 render 回调值，
+  经 SDK / Edge 路由测试，不能仅手写 payload 后声称真实按钮验收通过。
+- transport 用注入 fetch 检查实际 URL、HTTP 方法、序列、卡片 JSON 和本地预算
+  拦截；render 检查状态控件与不可变性。均不得访问真实飞书端点。
+
+真实 reply 冒烟和用户实际点击仍属于显式 opt-in 的 F2 / L3 验收，不能放进
+离线门禁，也不能被离线注入替代；证据与已知限制见 `docs/runbooks/f2-credentials.md`。

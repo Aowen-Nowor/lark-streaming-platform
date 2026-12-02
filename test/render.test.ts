@@ -492,3 +492,33 @@ describe("deliver 静态卡与元素上限", () => {
     expect(measureCardBytes({ a: "中" })).toBeGreaterThan(10);
   });
 });
+
+describe("R2 phase render boundary", () => {
+  it("full/sealed cards preserve answer and source state while toggling only phase controls", () => {
+    const state: RenderState = { answer: "中🙂 final", panelTitle: "panel", panelRows: [
+      { kind: "tool", toolName: "terminal", toolDetail: "detail", pending: false },
+    ], footer: { isAborted: true, durationMs: 1200 } };
+    const before = structuredClone(state);
+    Object.freeze(state.panelRows[0]); Object.freeze(state.panelRows); Object.freeze(state.footer); Object.freeze(state);
+    const open = renderFullCard(state, DEFAULT_THEME);
+    const sealed = renderSealedCard(state, DEFAULT_THEME);
+    const elements = (card: Record<string, unknown>) => (card.body as { elements: Record<string, unknown>[] }).elements;
+    expect(elements(open).find((e) => e.element_id === ANSWER_ELEMENT_ID)).toEqual(elements(sealed).find((e) => e.element_id === ANSWER_ELEMENT_ID));
+    expect(elementIds(open)).toContain(STOP_BUTTON_ID);
+    expect(elementIds(sealed)).not.toContain(STOP_BUTTON_ID);
+    expect(JSON.stringify(sealed)).not.toMatch(/"tag":"(?:button|input|select_static)"/);
+    expect(JSON.stringify(sealed)).toContain("**Stopped**");
+    expect(state).toEqual(before);
+    expect(renderSealedCard(state, DEFAULT_THEME)).toEqual(sealed);
+  });
+
+  it.each(["confirmed", "denied", "expired", "unauthorized"] as const)("settled %s strips all pending controls and callback behaviors", (status) => {
+    const interaction = { id: "q", kind: "clarify" as const, question: "Which?", options: [{ id: "a", label: "A" }] };
+    const before = structuredClone(interaction);
+    expect(JSON.stringify(renderInteractionPending(interaction, DEFAULT_THEME))).toContain('"type":"callback"');
+    const settled = JSON.stringify(renderInteractionSettled(interaction, status, DEFAULT_THEME, "A"));
+    expect(settled).not.toMatch(/"tag":"(?:button|input|select_static)"|"behaviors"/);
+    expect(settled).toContain("Which?");
+    expect(interaction).toEqual(before);
+  });
+});

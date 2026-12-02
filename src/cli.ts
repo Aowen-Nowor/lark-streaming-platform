@@ -1,7 +1,7 @@
 /**
  * 入口：装配 transport / engine / router / edge，跑常驻进程。
  *
- * 环境变量（.env 或 shell）：
+ * 环境变量（由启动 shell 导出；不会自动读取 .env / l3.env）：
  *   FEISHU_APP_ID / FEISHU_APP_SECRET            必需（app 凭证；只用来建卡与收事件）
  *   FEISHU_DOMAIN=feishu|lark
  *   FEISHU_VERIFICATION_TOKEN / FEISHU_ENCRYPT_KEY  卡片回调验签（缺 token → 回调端点 503）

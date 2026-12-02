@@ -19,10 +19,9 @@ fi
 
 say "依赖"
 if [ -f package-lock.json ]; then
-  npm ci --no-audit --no-fund
+  npm ci --offline --ignore-scripts --no-audit --no-fund
 else
-  echo "（没有 package-lock.json，走 npm install）"
-  npm install --no-audit --no-fund
+  fail "缺少 package-lock.json；离线门禁禁止联网安装或生成锁文件"
 fi
 
 say "类型检查（tsc --noEmit）"
@@ -36,9 +35,8 @@ cat <<'EOF'
 离线验证全部通过。
 
 真飞书冒烟（会往真实群发卡片，需凭证）：
-  export FEISHU_E2E_REAL=1
-  export FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=xxx FEISHU_CHAT_ID=oc_xxx
-  npm run smoke
+  按 docs/runbooks/f2-credentials.md 注入 l3.env（不要回显凭证）。
+  FEISHU_E2E_REAL=1 npm run smoke
 
 HTTP / 长连接联调：
   export LSP_AGENT=codex        # 或 dsh / hermes

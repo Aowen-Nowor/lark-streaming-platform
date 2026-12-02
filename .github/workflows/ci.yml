@@ -15,8 +15,7 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: npm run typecheck
-      - run: npm test
+      - run: npm run verify
 
   # 冻结的 Python 参考实现（对照 oracle）：只跑它自己的历史测试，允许失败告警
   # 而不阻断主流水线——它不再是被交付的实现，只是行为参照物。
