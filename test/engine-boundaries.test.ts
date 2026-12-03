@@ -111,6 +111,25 @@ describe("Tier A clarify/stop engine boundary", () => {
   });
 });
 
+describe("turn.ended engine boundary", () => {
+  it("seals immediately even when the clarify window is enabled, then ignores duplicate end frames", async () => {
+    const { engine, transport } = setup(1);
+    try {
+      await engine.submit(frame("turn.start"));
+      await engine.submit(frame("answer.delta", { delta: "partial" }));
+      const ended = await engine.submit(frame("turn.ended", { text: "final result", model: "offline-fixture" }));
+      expect(ended).toMatchObject({ verdict: "consumed" });
+      expect(engine.presentation("oc_test", "t1")).toEqual({ text: "final result", pending: false });
+      expect(transport.callsOf("cardkitCloseStreaming")).toHaveLength(1);
+      expect(JSON.stringify(transport.callsOf("cardkitCloseStreaming")[0])).toContain("final result");
+      expect(JSON.stringify(transport.callsOf("cardkitCloseStreaming")[0])).toContain("offline-fixture");
+
+      expect((await engine.submit(frame("turn.ended", { text: "duplicate" }))).verdict).toBe("consumed");
+      expect(transport.callsOf("cardkitCloseStreaming")).toHaveLength(1);
+    } finally { await engine.close(); }
+  });
+});
+
 describe("02-engine queue and degradation boundaries", () => {
   it("CREATING queues same-chat answer/panel, while another chat can create immediately", async () => {
     const { engine, transport } = setup();

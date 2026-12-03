@@ -287,4 +287,42 @@ describe("R2 CardKit wire and local rejection boundary", () => {
       expect(delay.mock.calls).toEqual([[200], [200], [200]]);
     },
   );
+
+  it.each([[0, false], [CODE.STREAMING_CLOSED, true]] as const)(
+    "seal verification maps only 300309 to confirmed closure (code=%i)",
+    async (code, confirmed) => {
+      const calls: { path: string; method: string | undefined; body: unknown }[] = [];
+      const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+        if (String(url).endsWith("/auth/v3/tenant_access_token/internal")) {
+          return Response.json({ code: 0, tenant_access_token: "offline-token", expire: 7200 });
+        }
+        calls.push({ path: new URL(String(url)).pathname, method: init?.method, body: JSON.parse(String(init?.body)) });
+        return Response.json({ code, msg: code === CODE.STREAMING_CLOSED ? "streaming closed" : "ok" });
+      });
+      const transport = new FeishuTransport(
+        { appId: "app", appSecret: "secret" },
+        { fetch: fetcher, retry: { delay: noSleep }, logger: { info: () => {} } },
+      );
+
+      await expect(transport.cardkitVerifyClosed("card-1", "answer", "final text", 12)).resolves.toBe(confirmed);
+      expect(calls).toEqual([{
+        path: "/open-apis/cardkit/v1/cards/card-1/elements/answer/content",
+        method: "PUT",
+        body: { content: "final text", sequence: 12 },
+      }]);
+      expect(transport.counts.cardkit_verify_closed).toBe(1);
+      expect(transport.counts.cardkit_reopen_streaming ?? 0).toBe(0);
+    },
+  );
+
+  it("seal verification propagates unexpected API failures instead of declaring closure", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (url) => String(url).endsWith("/auth/v3/tenant_access_token/internal")
+      ? Response.json({ code: 0, tenant_access_token: "offline-token", expire: 7200 })
+      : Response.json({ code: 500, msg: "fixture failure" }));
+    const transport = new FeishuTransport(
+      { appId: "app", appSecret: "secret" },
+      { fetch: fetcher, retry: { delay: noSleep }, logger: { info: () => {} } },
+    );
+    await expect(transport.cardkitVerifyClosed("card-1", "answer", "final text", 12)).rejects.toMatchObject({ code: 500 });
+  });
 });
