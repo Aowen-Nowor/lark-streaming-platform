@@ -71,19 +71,30 @@ OK ──任意卡片 API 失败──▶ DEGRADED ──冷却期满──▶ R
 | `turn.start` × 同 turn_id | 幂等忽略 |
 | `turn.start` × 异 turn_id | 旧回合真落定 → 建新卡 |
 | `turn.abort` × 活跃 | 标注中止后定稿 |
+| `turn.abort` × IDLE / SEALED | fallback；同一已定稿 turn 的迟到 abort 幂等忽略 |
+| `answer.*` × IDLE / SEALED | fallback；无可写入的活跃卡 |
 | `answer.*` × STREAMING | 打字机 |
 | `answer.final` × STREAMING | 进澄清窗口（`clarifyWindowSec>0`）或直落定 |
 | `answer.*` × CREATING | 暂存（队列） |
 | `answer.*` × PAUSED | 只缓冲，零 API |
 | `answer.final` × PAUSED | 真落定（缓冲含暂停期内容） |
+| `answer.*` × SEALING | fallback；定稿进行中不再写卡 |
+| `panel.*` × IDLE / SEALED | fallback；无可写入的活跃卡 |
 | `panel.*` × STREAMING | 面板变更 + 合并窗口 |
+| `panel.*` × CREATING | 暂存（队列） |
+| `panel.*` × PAUSED | 暂存（队列）；零 API |
+| `panel.*` × SEALING | fallback；定稿进行中不再写卡 |
 | `interaction.requested` × STREAMING | PAUSED |
+| `interaction.requested` × PAUSED | 幂等忽略；不替换当前等待中的交互 |
 | `interaction.requested` × SEALING(窗口挂起) | PAUSED（窗口命中） |
 | `interaction.requested` × IDLE / CREATING / SEALED / SEALING(窗口关闭) | fallback；不可复活终态卡 |
 | `interaction.resolved` × PAUSED | 续流 |
 | `interaction.resolved` × 非 PAUSED | 忽略（幂等） |
+| `turn.ended` × IDLE | 忽略 |
+| `turn.ended` × 活跃回合 | 立即定稿（不打开澄清窗口） |
 | `deliver` × 任意 | 旁路静态卡 |
-| 任意回合域帧 × 异 turn_id | **fallback**（迟到帧永不误入新卡） |
+| 任意回合域帧 × 活跃回合 + 异 turn_id | **fallback**（迟到帧永不误入新卡） |
+| 未路由事件 | fallback（显式失败，不静默消费） |
 
 ## 6. 观测
 

@@ -374,6 +374,33 @@ describe("字节预算裁剪", () => {
     const out = trimToBudget({ answer: "短", panelRows: [], panelTitle: "" }, DEFAULT_THEME);
     expect(out.report.answerTruncated).toBe(false);
   });
+
+  it("多字节答案裁剪保留尾部结论且不修改冻结的源状态", () => {
+    const rows: PanelRow[] = [
+      { kind: "interim", text: "临时进度" },
+      { kind: "thinking", text: "旧轮", roundIndex: 1 },
+      { kind: "thinking", text: "当前轮", roundIndex: 2 },
+    ];
+    const state: RenderState = {
+      answer: "答🙂".repeat(20_000) + "\n\n尾部结论仍在",
+      panelRows: rows,
+      panelTitle: "",
+      footer: { model: "offline-fixture" },
+    };
+    const before = JSON.stringify(state);
+    for (const row of rows) Object.freeze(row);
+    Object.freeze(rows);
+    Object.freeze(state.footer);
+    Object.freeze(state);
+
+    const out = trimToBudget(state, DEFAULT_THEME);
+    expect(JSON.stringify(state)).toBe(before);
+    expect(out.state).not.toBe(state);
+    expect(out.state.panelRows).not.toBe(state.panelRows);
+    expect(out.state.answer.endsWith("尾部结论仍在")).toBe(true);
+    expect(out.report).toMatchObject({ trimmedInterim: 1, trimmedThinkingRounds: 1, answerTruncated: true });
+    expect(out.report.bytes).toBeLessThanOrEqual(CARD_BYTE_BUDGET);
+  });
 });
 
 describe("markdown 卫生化", () => {

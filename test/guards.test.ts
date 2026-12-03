@@ -20,15 +20,22 @@ const rows: [TurnPhase | null, OutboundEventName, string, string, boolean?, numb
   [null, "turn.start", "create_turn", "turn_start_fresh"],
   ["streaming", "turn.start", "ignore", "turn_start_idempotent"],
   ["streaming", "turn.abort", "seal_abort", "turn_abort"],
+  [null, "turn.abort", "fallback", "turn_abort_no_active_turn"],
+  [null, "turn.ended", "ignore", "turn_ended_idle"],
+  ["streaming", "turn.ended", "answer_final_now", "turn_ended"],
+  [null, "answer.delta", "fallback", "answer_no_active_card"],
   ["creating", "answer.delta", "buffer_pending", "answer_buffered_creating"],
   ["streaming", "answer.delta", "stream_answer", "answer_stream"],
   ["streaming", "answer.final", "answer_final_window", "answer_final_window"],
   ["streaming", "answer.final", "answer_final_now", "answer_final_direct", false, 0],
   ["paused", "answer.delta", "buffer_resume", "answer_buffered_paused"],
   ["paused", "answer.final", "answer_final_now", "answer_final_paused"],
+  ["sealing", "answer.final", "fallback", "answer_sealing_in_progress"],
+  [null, "tool.start", "fallback", "panel_no_active_card"],
   ["creating", "tool.start", "buffer_pending", "panel_buffered_creating"],
   ["paused", "tool.start", "buffer_pending", "panel_buffered_paused"],
   ["streaming", "tool.start", "panel_event", "panel_apply"],
+  ["sealing", "tool.start", "fallback", "panel_sealing_in_progress"],
   ["streaming", "interaction.requested", "pause_interaction", "interaction_pause"],
   ["sealing", "interaction.requested", "pause_interaction", "interaction_window_hit", true],
   ["sealing", "interaction.requested", "fallback", "interaction_without_stream"],
@@ -62,10 +69,15 @@ describe("02-engine §5 guard table", () => {
       [event("turn.start", "new"), { action: "seal_and_create", owner: "turn_start_supersede" }],
       [event("deliver", "other"), { action: "deliver", owner: "deliver_bypass" }],
       [event("answer.delta", "old"), { action: "fallback", owner: "stale_turn_frame", detail: "no_active_card" }],
+      [event("unknown.event" as OutboundEventName), { action: "fallback", owner: "unrouted_event", detail: "unknown_event" }],
     ] as const) {
       expect(decide(box, ev, settings)).toEqual(expected);
       owners.add(expected.owner);
     }
+    const lateAbortBox = boxAt("streaming");
+    lateAbortBox.sealed.push(newTurn("chat", "turn", 0));
+    expect(decide(lateAbortBox, event("turn.abort"), settings)).toEqual({ action: "ignore", owner: "turn_abort_idempotent" });
+    owners.add("turn_abort_idempotent");
     expect(Object.isFrozen(GUARD_OWNERS)).toBe(true);
     expect(Object.values(GUARD_OWNERS).filter((owner) => !owners.has(owner))).toEqual([]);
   });
