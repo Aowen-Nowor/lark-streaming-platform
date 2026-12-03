@@ -133,6 +133,46 @@ Hermes 内置 Feishu 平台与本插件同名的注册冲突。
 `agent.wait` 等终态、`sessions.*` 维持会话、订阅事件族。事件目录与 approvals
 RPC 细节**未读到**（§6 V3），因此不臆造映射。
 
+### 4.6 R3 Claude / OpenClaw 集成评估（本轮不新增 runtime）
+
+**已有接入面**：`AgentRuntime` / `BaseRuntime`（`src/runtime/types.ts`）固定
+`openSession`、`send`、`steer`、`interrupt`、`respondInteraction`、`close` 和
+`capabilities()`；`RuntimeContext` 提供 `emit`、`newTurnId`、时钟与日志。所有出站
+内容必须是 LSEP/2 `OutboundEnvelope`，并经 `ctx.emit` 进入 `createSafeRuntimeEmit`
+和 `StreamingEngine`，以便消费失败统一聚合原生文本。`SessionRouter` 已按能力处理
+steer / interrupt 降级；`src/cli.ts` 通过 runtime map 注册实例、选择默认项并在关停时
+调用 `close()`。因此两种接入都不需要改 engine、render、transport 或协议。
+
+**Claude 最小实现建议**：新增 `src/runtime/claude.ts`，通过
+`@anthropic-ai/claude-agent-sdk` 的 `query()` 消费 `includePartialMessages` 流；按
+chat 绑定 SDK session，并为每次输入分配一个 turn id。`text_delta` 映射到
+`answer.delta`，可识别的 `tool_use` 先发 `tool.start`，完整参数再发
+`tool.updated` / `tool.end`，`ResultMessage` 映射用量和终态。将 SDK 的权限回调挂到
+`interaction.requested`，以 request id 保存待决回调，再由 `respondInteraction()`
+返回结果；除非 SDK 给出受约束、可验证的秘密值回调，不声明 `interaction.secret`。
+首次实现只在包版本固定后确认 query/session 的续接、steer 和取消语义：未证明可靠前
+分别声明 `resume`、`steer`、`interrupt` 为 false，并沿用 `BaseRuntime` 的不支持路径。
+推理 / thinking / 子代理等能力也只在实际事件可区分且有 fixture 后开放；不从工具输出
+文本猜测。注册只需在 `src/runtime/index.ts` 导出、`src/cli.ts` 加入 runtime map 和
+默认项选择，然后按能力矩阵补一条 CLI 配置。
+
+**OpenClaw 最小实现建议**：新增 `src/runtime/openclaw.ts`，作为 Gateway 外部 WS RPC
+客户端，以 chat 映射 `sessions.*` 会话，通过 `agent` 发起、`agent.wait` 等待终态，
+并仅消费已确认的 Gateway 事件。当前 `spawnJsonRpc()` 是 stdio JSON-RPC，Hermes WS
+消息又是本仓库自己的壳协议；二者都不能直接当成 Gateway 客户端。先从 Gateway 文档
+确认握手 / 认证、事件名与 payload、请求关联、断线后状态恢复和 approvals RPC（§6 V3），
+再决定最小 WS transport。协议未确认时保持 `answerStream="final"`、无交互 / steer /
+interrupt 等保守能力；只有真实 delta、取消和审批的 RPC 语义通过回归夹具后才逐项提升
+能力，不依赖 experimental 插件 API。
+
+**共同测试策略**：不在离线测试中启动 Claude、OpenClaw、调用云 API 或使用用户凭证。
+给 runtime 注入最窄的 SDK / WebSocket port，并用 fixture 驱动握手、事件、终态、拒绝、
+断线和重复消息；断言每个帧的 chat / turn / event / payload、单次定稿、能力降级和
+`close()` 清理。另用 `SessionRouter` 覆盖 steer 与 interrupt 的能力分支，并让 runtime
+输出经过安全 emit 接入假 transport 的 engine boundary，验证 fallback 不丢最终正文。
+OpenClaw 的 wire fixture 应以已核对的官方协议为准；在 §6 V3 关闭前只测试可独立确认的
+启动失败与 fail-closed 行为，不为未知事件编造成功路径。
+
 ## 5. 新增一个 runtime 的最小步骤
 
 1. `src/runtime/<name>.ts`：继承 `BaseRuntime`，实现 7 个动词 + `capabilities()`；
